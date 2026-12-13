@@ -24,7 +24,7 @@ admin.site.register(Report)
 admin.site.register(District)
 admin.site.register(Ville)
 admin.site.register(Quartier)
-
+admin.site.register(PortefeuillePOS)
 
 from .models import MobileVendor, VendorActivity, VendorPerformance
 
@@ -67,61 +67,72 @@ class PhotoInline(admin.TabularInline):
 
 @admin.register(PointOfSale)
 class PointOfSaleAdmin(admin.ModelAdmin):
-    inlines = [PhotoInline]
 
-    list_display = [
-        'name', 'commune', 'type', 'status', 'potentiel',
-        'score_global', 'brander', 'gps_valid', 'fiche_complete',
-        'agent_name', 'created_at',
-    ]
-    list_filter = [
-        'status', 'type', 'potentiel', 'commune', 'district',
-        'brander', 'gps_valid', 'fiche_complete', 'grande_voie',
-    ]
-    search_fields = ['name', 'owner', 'commune', 'quartier', 'address', 'agent_name', 'marque_brander']
-    readonly_fields = [
+    # Affiché en lecture seule — calculé automatiquement
+    readonly_fields = (
+        'potentiel',
         'score_a', 'score_d', 'score_e', 'score_global',
         'eligibilite_branding', 'eligibilite_exclusivite', 'eligibilite_activation',
-        'gps_valid', 'fiche_complete', 'created_at', 'updated_at',
-    ]
-    ordering = ['-created_at']
+        'gps_valid', 'fiche_complete',
+        'created_at', 'updated_at',
+    )
 
     fieldsets = (
-        ('Identification', {
-            'fields': ('user', 'name', 'owner', 'phone', 'email', 'avatar', 'registration_date')
+        ('Informations de base', {
+            'fields': (
+                'user', 'name', 'owner', 'phone', 'email', 'address', 'avatar',
+            )
         }),
         ('Localisation', {
-            'fields': ('address', 'commune', 'quartier', 'district', 'region', 'latitude', 'longitude')
+            'fields': (
+                'latitude', 'longitude', 'district', 'region', 'commune', 'quartier',
+            )
         }),
-        ('Catégorie & Statut', {
-            'fields': ('type', 'status', 'potentiel', 'grande_voie')
-        }),
-        ('Branding', {
-            'fields': ('brander', 'marque_brander', 'branding_image')
-        }),
-        ('Indicateurs analytiques', {
-            'fields': ('visibilite', 'accessibilite', 'affluence', 'digitalisation')
-        }),
-        ('Scores calculés (lecture seule)', {
-            'fields': ('score_a', 'score_d', 'score_e', 'score_global'),
-            'classes': ('collapse',),
-        }),
-        ('Éligibilités (lecture seule)', {
-            'fields': ('eligibilite_branding', 'eligibilite_exclusivite', 'eligibilite_activation'),
-            'classes': ('collapse',),
-        }),
-        ('Collecte terrain', {
-            'fields': ('agent_name', 'date_collecte', 'gps_valid', 'fiche_complete')
+        ('Catégorisation', {
+            'fields': (
+                'type', 'status',
+                # potentiel retiré des champs éditables
+            )
         }),
         ('Commerce', {
-            'fields': ('turnover', 'monthly_turnover', 'monthly_orders', 'evaluation_score')
+            'fields': (
+                'registration_date', 'turnover', 'monthly_turnover', 'monthly_orders',
+            )
         }),
-        ('Meta', {
+        ('Branding', {
+            'fields': (
+                'brander', 'marque_brander', 'branding_image',
+            )
+        }),
+        ('Indicateurs analytiques', {
+            'fields': (
+                'visibilite', 'accessibilite', 'affluence', 'digitalisation',
+            )
+        }),
+        ('Données terrain', {
+            'fields': (
+                'grande_voie', 'nb_concurrents', 'classe_quartier',
+                'anciennete_annees', 'facade_metres',
+            )
+        }),
+        ('Agent collecteur', {
+            'fields': (
+                'agent_name', 'date_collecte',
+            )
+        }),
+        ('Scores calculés (lecture seule)', {
+            'fields': (
+                'potentiel',
+                'score_a', 'score_d', 'score_e', 'score_global',
+                'eligibilite_branding', 'eligibilite_exclusivite', 'eligibilite_activation',
+                'gps_valid', 'fiche_complete',
+            )
+        }),
+        ('Timestamps', {
             'fields': ('created_at', 'updated_at'),
             'classes': ('collapse',),
         }),
     )
-
 
 @admin.register(PointOfSalePhoto)
 class PointOfSalePhotoAdmin(admin.ModelAdmin):

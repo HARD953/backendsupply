@@ -44,7 +44,18 @@ class RoleSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Role
-        fields = ['id', 'name', 'description','color', 'permissions', 'users','tableau','distributeurs','commerciaux','prospects','inventaire','commande','utilisateur','analytique','geolocalisation','configuration','positions','createcommande','vuecommande','dashboard_analytique']
+        fields = ['id', 'name', 'description', 'color', 'permissions', 'users', 'rights', *Role.MENU_PERMISSIONS]
+
+    def validate_rights(self, value):
+        """{module: {create, update, delete, export}} : modules et actions connus seulement."""
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Format attendu : {module: {action: true|false}}.")
+        clean = {}
+        for module, actions in value.items():
+            if module not in Role.MENU_PERMISSIONS or not isinstance(actions, dict):
+                continue
+            clean[module] = {a: bool(actions.get(a)) for a in Role.ACTIONS}
+        return clean
         
 from django.contrib.auth.hashers import make_password
 
@@ -101,13 +112,119 @@ class PointOfSaleSerializer(serializers.ModelSerializer):
         model = PointOfSale
         fields = ['id', 'name', 'phone', 'email', 'address', 'type', 'registration_date']
 
+# class UserProfileSerializer(serializers.ModelSerializer):
+#     user = UserCreateSerializer(required=True)
+    
+#     # CORRECTION ICI : Utiliser le serializer au lieu de PrimaryKeyRelatedField
+#     points_of_sale = PointOfSaleSerializer(many=True, read_only=True)
+    
+#     # Champ pour l'écriture des points de vente (garder PrimaryKeyRelatedField pour l'écriture)
+#     points_of_sale_ids = serializers.PrimaryKeyRelatedField(
+#         queryset=PointOfSale.objects.all(),
+#         many=True,
+#         source='points_of_sale',
+#         write_only=True,
+#         required=False
+#     )
+    
+#     role_name = serializers.CharField(source='role.name', read_only=True)
+    
+#     # Champ pour l'écriture du rôle
+#     role_id = serializers.PrimaryKeyRelatedField(
+#         queryset=Role.objects.all(), 
+#         source='role', 
+#         write_only=True,
+#         required=False,
+#         allow_null=True
+#     )
+
+#     class Meta:
+#         model = UserProfile
+#         fields = [
+#             'id', 'user', 'phone', 'location', 'role', 'join_date', 
+#             'last_login', 'status', 'avatar', 'points_of_sale', 'points_of_sale_ids',
+#             'establishment_name', 'establishment_phone', 'establishment_email',
+#             'establishment_address', 'establishment_type', 'establishment_registration_date',
+#             'owner',
+#             # Champs supplémentaires
+#             'role_name',
+#             # Champs write-only
+#             'role_id'
+#         ]
+#         read_only_fields = ['join_date', 'last_login', 'owner']
+
+#     def create(self, validated_data):
+#         # Extraire les données de l'utilisateur
+#         user_data = validated_data.pop('user')
+        
+#         # Vérifier que l'username n'existe pas déjà
+#         if User.objects.filter(username=user_data['username']).exists():
+#             raise serializers.ValidationError({"username": "Cet username existe déjà."})
+        
+#         # Vérifier que l'email n'existe pas déjà
+#         if User.objects.filter(email=user_data['email']).exists():
+#             raise serializers.ValidationError({"email": "Cet email existe déjà."})
+        
+#         # Extraire les points de vente
+#         points_of_sale = validated_data.pop('points_of_sale', [])
+        
+#         # Créer le nouvel utilisateur
+#         password = user_data.pop('password')
+#         user = User.objects.create(**user_data)
+#         user.set_password(password)
+#         user.save()
+        
+#         # Récupérer l'owner (utilisateur connecté) depuis le contexte
+#         owner = self.context['request'].user
+        
+#         # Créer le profil utilisateur avec l'owner
+#         user_profile = UserProfile.objects.create(
+#             user=user, 
+#             owner=owner,
+#             **validated_data
+#         )
+        
+#         # Ajouter les points de vente
+#         if points_of_sale:
+#             user_profile.points_of_sale.set(points_of_sale)
+        
+#         return user_profile
+
+#     def update(self, instance, validated_data):
+#         # Mettre à jour les données de l'utilisateur si fournies
+#         user_data = validated_data.pop('user', None)
+#         if user_data:
+#             user = instance.user
+#             for attr, value in user_data.items():
+#                 if attr == 'password':
+#                     user.set_password(value)
+#                 else:
+#                     setattr(user, attr, value)
+#             user.save()
+        
+#         # Mettre à jour les points de vente
+#         points_of_sale = validated_data.pop('points_of_sale', None)
+        
+#         # Mettre à jour le profil
+#         for attr, value in validated_data.items():
+#             setattr(instance, attr, value)
+        
+#         instance.save()
+        
+#         if points_of_sale is not None:
+#             instance.points_of_sale.set(points_of_sale)
+        
+#         return instance
+
+
+
 class UserProfileSerializer(serializers.ModelSerializer):
     user = UserCreateSerializer(required=True)
-    
-    # CORRECTION ICI : Utiliser le serializer au lieu de PrimaryKeyRelatedField
+ 
+    # Lecture : retourne les objets complets
     points_of_sale = PointOfSaleSerializer(many=True, read_only=True)
-    
-    # Champ pour l'écriture des points de vente (garder PrimaryKeyRelatedField pour l'écriture)
+ 
+    # Écriture : accepte une liste d'IDs entiers
     points_of_sale_ids = serializers.PrimaryKeyRelatedField(
         queryset=PointOfSale.objects.all(),
         many=True,
@@ -115,94 +232,114 @@ class UserProfileSerializer(serializers.ModelSerializer):
         write_only=True,
         required=False
     )
-    
+ 
+    # Lecture du nom du rôle
     role_name = serializers.CharField(source='role.name', read_only=True)
-    
-    # Champ pour l'écriture du rôle
+ 
+    # Écriture du rôle via son PK
     role_id = serializers.PrimaryKeyRelatedField(
-        queryset=Role.objects.all(), 
-        source='role', 
+        queryset=Role.objects.all(),
+        source='role',
         write_only=True,
         required=False,
         allow_null=True
     )
-
+ 
+    # ⚠️ FIX : 'role' en lecture seule (ne pas l'inclure en écriture car role_id le gère)
+    role = serializers.PrimaryKeyRelatedField(read_only=True)
+ 
     class Meta:
         model = UserProfile
         fields = [
-            'id', 'user', 'phone', 'location', 'role', 'join_date', 
-            'last_login', 'status', 'avatar', 'points_of_sale', 'points_of_sale_ids',
+            'id', 'user', 'phone', 'location',
+            'role',           # read_only → retourne l'ID du rôle
+            'role_id',        # write_only → pour créer/modifier le rôle
+            'role_name',      # read_only → nom lisible du rôle
+            'join_date', 'last_login', 'status', 'avatar',
+            'points_of_sale',     # read_only → objets complets
+            'points_of_sale_ids', # write_only → liste d'IDs
             'establishment_name', 'establishment_phone', 'establishment_email',
-            'establishment_address', 'establishment_type', 'establishment_registration_date',
-            'owner',
-            # Champs supplémentaires
-            'role_name',
-            # Champs write-only
-            'role_id'
+            'establishment_address', 'establishment_type',
+            'establishment_registration_date', 'owner',
         ]
         read_only_fields = ['join_date', 'last_login', 'owner']
+ 
+    def validate_role_id(self, role):
+        """Un compte ne peut donner que des droits qu'il possède lui-même (jamais SuperU, sauf par SuperU)."""
+        from .access import menu_flags
+        from .scoping import is_super_user
+        requester = self.context['request'].user
+        if role is None or is_super_user(requester):
+            return role
+        if role.name == 'SuperU':
+            raise serializers.ValidationError("Seule l'équipe LanfiaLink peut attribuer le rôle SuperU.")
+        extra = {n for n in Role.MENU_PERMISSIONS if getattr(role, n, False)} - menu_flags(requester)
+        if extra:
+            raise serializers.ValidationError(
+                f"Ce rôle donne des droits que vous n'avez pas : {', '.join(sorted(extra))}.")
+        return role
+
+    def validate_points_of_sale_ids(self, points_of_sale):
+        """On ne peut rattacher un utilisateur qu'à des points de vente de son propre périmètre."""
+        from .scoping import points_of_sale_for
+        allowed = set(points_of_sale_for(self.context['request'].user).values_list('id', flat=True))
+        outside = [p.id for p in points_of_sale if p.id not in allowed]
+        if outside:
+            raise serializers.ValidationError("Certains points de vente sont hors de votre périmètre.")
+        return points_of_sale
 
     def create(self, validated_data):
-        # Extraire les données de l'utilisateur
         user_data = validated_data.pop('user')
-        
-        # Vérifier que l'username n'existe pas déjà
+        points_of_sale = validated_data.pop('points_of_sale', [])
+ 
+        # Vérifications d'unicité
         if User.objects.filter(username=user_data['username']).exists():
             raise serializers.ValidationError({"username": "Cet username existe déjà."})
-        
-        # Vérifier que l'email n'existe pas déjà
         if User.objects.filter(email=user_data['email']).exists():
             raise serializers.ValidationError({"email": "Cet email existe déjà."})
-        
-        # Extraire les points de vente
-        points_of_sale = validated_data.pop('points_of_sale', [])
-        
-        # Créer le nouvel utilisateur
+ 
         password = user_data.pop('password')
         user = User.objects.create(**user_data)
         user.set_password(password)
         user.save()
-        
-        # Récupérer l'owner (utilisateur connecté) depuis le contexte
+ 
         owner = self.context['request'].user
-        
-        # Créer le profil utilisateur avec l'owner
+ 
         user_profile = UserProfile.objects.create(
-            user=user, 
+            user=user,
             owner=owner,
             **validated_data
         )
-        
-        # Ajouter les points de vente
+ 
         if points_of_sale:
             user_profile.points_of_sale.set(points_of_sale)
-        
+ 
         return user_profile
-
+ 
     def update(self, instance, validated_data):
-        # Mettre à jour les données de l'utilisateur si fournies
         user_data = validated_data.pop('user', None)
+ 
         if user_data:
             user = instance.user
             for attr, value in user_data.items():
                 if attr == 'password':
-                    user.set_password(value)
+                    # ⚠️ FIX : n'écraser le mot de passe que s'il est non vide
+                    if value and value.strip():
+                        user.set_password(value)
                 else:
                     setattr(user, attr, value)
             user.save()
-        
-        # Mettre à jour les points de vente
+ 
         points_of_sale = validated_data.pop('points_of_sale', None)
-        
-        # Mettre à jour le profil
+ 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
-        
+ 
         instance.save()
-        
+ 
         if points_of_sale is not None:
             instance.points_of_sale.set(points_of_sale)
-        
+ 
         return instance
 
 from rest_framework import serializers
@@ -354,6 +491,27 @@ class SimpleProductSerializer1(serializers.ModelSerializer):
         model = Product
         fields = ['id', 'name', 'sku', 'status']
 
+class ThumbnailField(serializers.SerializerMethodField):
+    """Vignette 128 px du produit (api/product_images.py) : `kind` = 'variant' | 'product', `path` vers l'objet."""
+
+    def __init__(self, kind='variant', path=None, **kwargs):
+        self.kind, self.path = kind, path
+        super().__init__(**kwargs)
+
+    def bind(self, field_name, parent):
+        super().bind(field_name, parent)
+        self.method_name = None
+
+    def to_representation(self, obj):
+        from .product_images import product_thumb, variant_thumb
+        for attr in (self.path.split('.') if self.path else []):
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                return None
+        request = self.context.get('request')
+        return product_thumb(obj, request) if self.kind == 'product' else variant_thumb(obj, request)
+
+
 class ProductVariantSerializer(serializers.ModelSerializer):
     format = ProductFormatSerializer(read_only=True)
     format_id = serializers.PrimaryKeyRelatedField(
@@ -371,12 +529,19 @@ class ProductVariantSerializer(serializers.ModelSerializer):
         required=True  # Ajout de required=True pour s'assurer que product_id est toujours fourni
     )
 
+    thumbnail = ThumbnailField()
+
+    # En dépôt = disponible + réservé par des commandes pas encore parties
+    on_hand = serializers.IntegerField(read_only=True)
+
     class Meta:
         model = ProductVariant
         fields = [
             'id', 'product', 'product_id', 'format', 'format_id', 
-            'current_stock', 'min_stock', 'max_stock', 'price', 'barcode', 'image'
+            'current_stock', 'reserved_stock', 'on_hand', 'min_stock', 'max_stock', 'price', 'barcode', 'image', 'thumbnail',
+            'unit_weight_kg', 'unit_volume_l',
         ]
+        read_only_fields = ['reserved_stock', 'on_hand']
 
 class ProductSerializer(serializers.ModelSerializer):
     category = CategorySerializer(read_only=True)
@@ -393,6 +558,7 @@ class ProductSerializer(serializers.ModelSerializer):
     )
     variants = ProductVariantSerializer(many=True, read_only=True)
     images = ProductImageSerializer(many=True, read_only=True)
+    thumbnail = ThumbnailField(kind='product')
     # format_id = serializers.PrimaryKeyRelatedField(
     #     queryset=ProductFormat.objects.all(), source='format', write_only=True, allow_null=True
     # )
@@ -401,20 +567,47 @@ class ProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = [
             'id', 'name', 'category', 'category_id', 'sku', 'supplier', 'supplier_id',
-            'point_of_sale', 'point_of_sale_id', 'description', 'status', 'main_image',
+            'point_of_sale', 'point_of_sale_id', 'description', 'status', 'main_image', 'thumbnail',
             'last_updated', 'created_at', 'variants', 'images'
         ]
 
+    def validate(self, data):
+        # Chaque produit a une image : elle s'affiche (en vignette) partout où il est cité
+        if self.instance is None and not data.get('main_image'):
+            raise serializers.ValidationError({'main_image': "Ajoutez une photo du produit."})
+        return data
+
 class SimpleProductSerializer(serializers.ModelSerializer):
+    thumbnail = ThumbnailField(kind='product')  # vignette des cartes « Produits en alerte »
+
     class Meta:
         model = Product
-        fields = ['id', 'name', 'sku', 'status']
+        fields = ['id', 'name', 'sku', 'status', 'thumbnail']
+
+def movement_origin(m):
+    """Libellé de l'opération qui a fait bouger le stock (« Commande #12 · Transfert #4 », « Inventaire #3 »…)."""
+    parts = []
+    if m.order_id:
+        parts.append(f"Commande #{m.order_id}")
+    if m.transfer_id:
+        parts.append(f"Transfert #{m.transfer_id}")
+    if m.supplier_order_id:
+        parts.append(f"Achat fabricant #{m.supplier_order_id}")
+    if m.stock_count_id:
+        parts.append(f"Inventaire #{m.stock_count_id}")
+    return " · ".join(parts) or "Saisie manuelle"
+
 
 class StockMovementSerializer(serializers.ModelSerializer):
     # Champs en lecture seule
     product_variant = ProductVariantSerializer(read_only=True)
     product_name = serializers.CharField(source='product_variant.product.name', read_only=True)
     user = serializers.CharField(source='user.username', read_only=True)
+    # Opération à l'origine du mouvement (commande, transfert, achat fabricant, inventaire), en clair
+    origin = serializers.SerializerMethodField()
+
+    def get_origin(self, obj):
+        return movement_origin(obj)
     
     # Champs en écriture seule pour la création
     product_variant_id = serializers.PrimaryKeyRelatedField(
@@ -427,9 +620,10 @@ class StockMovementSerializer(serializers.ModelSerializer):
         model = StockMovement
         fields = [
             'id', 'product_variant', 'product_variant_id', 'product_name',
-            'type', 'quantity', 'date', 'reason', 'user', 'created_at'
+            'type', 'quantity', 'date', 'reason', 'user', 'created_at',
+            'order', 'transfer', 'supplier_order', 'stock_count', 'origin'
         ]
-        read_only_fields = ['id', 'user', 'created_at']
+        read_only_fields = ['id', 'user', 'created_at', 'order', 'transfer', 'supplier_order', 'stock_count']
 
     def validate_quantity(self, value):
         """Valider que la quantité est positive"""
@@ -463,12 +657,19 @@ class OrderItemSerializer(serializers.ModelSerializer):
     )
     product_name = serializers.CharField(source='product_variant.product.name', read_only=True)
     name = serializers.CharField(required=False)
+    thumbnail = ThumbnailField(path='product_variant')
+    # Lots d'où sont partis les produits (premier périmé, premier sorti)
+    lots = serializers.SerializerMethodField()
+
+    def get_lots(self, obj):
+        return [{'lot': l.lot.lot_number, 'expiry_date': l.lot.expiry_date, 'quantity': l.quantity}
+                for l in obj.lots.select_related('lot')]
 
     class Meta:
         model = OrderItem
         fields = [
-            'id', 'product_variant', 'product_variant_id', 'product_name',
-            'name', 'quantity', 'price', 'total','quantity_affecte'
+            'id', 'product_variant', 'product_variant_id', 'product_name', 'thumbnail',
+            'name', 'quantity', 'price', 'total','quantity_affecte', 'quantity_received', 'quantity_backorder', 'lots'
         ]
         extra_kwargs = {
             'total': {'required': False},
@@ -506,16 +707,46 @@ class OrderSerializer(serializers.ModelSerializer):
         source='point_of_sale',
         read_only=True
     )
+    # Boutique acheteuse (commande passée depuis LanfiaLink Commerce) : c'est elle qui paie.
+    buyer_pos_details = serializers.SerializerMethodField()
+
+    def get_buyer_pos_details(self, obj):
+        b = obj.buyer_pos
+        return {'id': b.id, 'name': b.name, 'commune': b.commune} if b else None
+
+    # Reliquat encore dû, commandes de reliquat créées, validation, annulation
+    backorder_units = serializers.SerializerMethodField()
+    backorders = serializers.SerializerMethodField()
+    approval_status_label = serializers.CharField(source='get_approval_status_display', read_only=True)
+    kind_label = serializers.CharField(source='get_kind_display', read_only=True)
+
+    def get_backorder_units(self, obj):
+        return sum(i.quantity_backorder for i in obj.items.all())
+
+    def get_backorders(self, obj):
+        return list(obj.backorders.values_list('id', flat=True))
+
+    # Commercial à qui la commande est confiée (il la livre en la vendant au client)
+    assigned_vendor = serializers.SerializerMethodField()
+
+    def get_assigned_vendor(self, obj):
+        if obj.kind != 'commande':
+            return None
+        a = next(iter(obj.vendor_activities.all()), None)
+        return {'id': a.vendor_id, 'name': f"{a.vendor.first_name} {a.vendor.last_name}".strip()} if a else None
 
     class Meta:
         model = Order
         fields = [
-            'id','point_of_sale', 
+            'id','point_of_sale', 'buyer_pos', 'buyer_pos_details',
             'point_of_sale_details', 'status', 'total', 'date', 
             'delivery_date', 'priority', 'notes', 'created_at', 
-            'updated_at', 'items','customer'
+            'updated_at', 'items','customer',
+            'kind', 'kind_label', 'approval_status', 'approval_status_label', 'approval_note', 'cancel_reason',
+            'backorder_of', 'backorder_units', 'backorders', 'assigned_vendor',
         ]
-        read_only_fields = ['status', 'total', 'created_at', 'updated_at','customer']
+        read_only_fields = ['status', 'total', 'created_at', 'updated_at','customer', 'buyer_pos', 'kind', 'approval_status',
+                            'approval_note', 'cancel_reason', 'backorder_of']
 
     def validate(self, data):
         items = data.get('items', [])
@@ -702,6 +933,8 @@ from .models import PointOfSale
 
 class MobileVendorSerializer(serializers.ModelSerializer):
     point_of_sale_name = serializers.CharField(source='point_of_sale.name', read_only=True)
+    # Dépôt principal et distributeurs liés : à qui ce vendeur-livreur peut être confié
+    distributor_ids = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     vehicle_type_display = serializers.CharField(source='get_vehicle_type_display', read_only=True)
     full_name = serializers.SerializerMethodField()
@@ -718,7 +951,7 @@ class MobileVendorSerializer(serializers.ModelSerializer):
     class Meta:
         model = MobileVendor
         fields = [
-            'id', 'first_name', 'last_name', 'full_name', 'phone', 'email', 
+            'id', 'distributor_ids', 'first_name', 'last_name', 'full_name', 'phone', 'email', 
             'photo', 'status', 'status_display', 'vehicle_type', 'vehicle_type_display',
             'vehicle_id', 'zones', 'performance', 'average_daily_sales',
             'point_of_sale', 'point_of_sale_name', 'date_joined', 'last_activity',
@@ -728,6 +961,9 @@ class MobileVendorSerializer(serializers.ModelSerializer):
             'point_of_sale': {'required': True},
             'phone': {'required': True}
         }
+
+    def get_distributor_ids(self, obj):
+        return obj.distributor_ids()
 
     def get_full_name(self, obj):
         return f"{obj.first_name} {obj.last_name}"
@@ -782,14 +1018,28 @@ class VendorActivitySerializer(serializers.ModelSerializer):
     vendor_name = serializers.CharField(source='vendor.full_name', read_only=True)
     activity_type_display = serializers.CharField(source='get_activity_type_display', read_only=True)
     order_items = OrderItemSerializer(source='related_order.items', many=True, read_only=True)
+    # Stock d'une commande de point de vente / pushcart : ne se vend qu'à ce client (lanfia.services.network)
+    reserved_for = serializers.SerializerMethodField()
+
+    def get_reserved_for(self, obj):
+        from lanfia.services.network import reserved_buyer
+        b = reserved_buyer(obj)
+        return {'id': b.id, 'name': b.name, 'merchant_id': b.merchant_id, 'phone': b.phone,
+                'kind': 'pushcart' if b.type == 'pushcart' else 'pdv'} if b else None
     total_products = serializers.SerializerMethodField()
     total_amount = serializers.SerializerMethodField()
+    # Stock de la commande produit par produit (l'app vend sur ces quantités, pas sur le total de l'activité)
+    lines = serializers.SerializerMethodField()
+
+    def get_lines(self, obj):
+        from lanfia.services.vans import order_lines
+        return order_lines(obj)
 
     class Meta:
         model = VendorActivity
         fields = [
             'id', 'vendor', 'vendor_name', 'activity_type', 'activity_type_display',
-            'timestamp', 'location', 'notes', 'related_order', 'order_items',
+            'timestamp', 'location', 'notes', 'related_order', 'order_items', 'reserved_for', 'lines',
             'quantity_assignes', 'quantity_sales', 'total_products', 'total_amount', 
             'created_at', 'quantity_restante'
         ]
@@ -879,13 +1129,14 @@ class PurchaseSerializer(serializers.ModelSerializer):
     """
     vendor = serializers.PrimaryKeyRelatedField(queryset=MobileVendor.objects.all(),required=False)
     full_name = serializers.CharField(read_only=True)
+    merchant_id = serializers.CharField(source='merchant.merchant_id', read_only=True, default=None)
 
     class Meta:
         model = Purchase
         fields = [
-            'id', 'vendor', 'first_name', 'last_name', 'full_name', 
+            'id', 'vendor', 'first_name', 'last_name', 'full_name','etat_branding', 
             'zone', 'amount', 'photo', 'purchase_date', 'base','pushcard_type','latitude','longitude','phone',
-            'created_at', 'updated_at'
+            'merchant_id', 'created_at', 'updated_at'
         ]
         read_only_fields = ['created_at', 'updated_at','vendor']
 
@@ -907,7 +1158,8 @@ class SaleSerializer(serializers.ModelSerializer):
     format = serializers.CharField(source='product_variant.format.name', read_only=True)
     customer_name = serializers.CharField(source='customer.full_name', read_only=True)
     vendor_name = serializers.CharField(source='vendor.full_name', read_only=True)
-    
+    product_thumbnail = ThumbnailField(path='product_variant')
+
     class Meta:
         model = Sale
         fields = [
@@ -925,7 +1177,8 @@ class SaleSerializer(serializers.ModelSerializer):
             'vendor_name',
             'vendor_activity',
             'latitude',
-            'longitude'
+            'longitude',
+            'product_thumbnail',
         ]
         read_only_fields = ['created_at', 'updated_at', 'vendor']
 
@@ -934,10 +1187,8 @@ class SaleSerializer(serializers.ModelSerializer):
         Création d'une vente avec gestion atomique
         Le signal pre_save gérera automatiquement la mise à jour des quantités
         """
-        with transaction.atomic():
-            # Le signal pre_save s'occupera de tout
-            sale = Sale.objects.create(**validated_data)
-            return sale
+        from lanfia.services.vans import record_sale
+        return record_sale(Sale, validated_data)
     
     def update(self, instance, validated_data):
         """
@@ -958,7 +1209,8 @@ class SaleSerializer(serializers.ModelSerializer):
     format = serializers.CharField(source='product_variant.format.name', read_only=True)
     customer_name = serializers.CharField(source='customer.full_name', read_only=True)
     vendor_name = serializers.CharField(source='vendor.full_name', read_only=True)
-    
+    product_thumbnail = ThumbnailField(path='product_variant')
+
     class Meta:
         model = Sale
         fields = [
@@ -976,19 +1228,32 @@ class SaleSerializer(serializers.ModelSerializer):
             'vendor_name',
             'vendor_activity',
             'latitude',
-            'longitude'
+            'longitude',
+            'product_thumbnail',
         ]
         read_only_fields = ['created_at', 'updated_at', 'vendor']
+
+    def validate(self, data):
+        """Vente réservée au client qui a commandé quand le stock vient de sa commande (voir lanfia.services.network)."""
+        from lanfia.services.network import check_field_sale
+        request = self.context.get('request')
+        vendor = getattr(request.user, 'mobile_vendor', None) if request else None
+        if self.instance is None or 'customer' in data or 'vendor_activity' in data:
+            check_field_sale(vendor or getattr(self.instance, 'vendor', None),
+                             data.get('vendor_activity', getattr(self.instance, 'vendor_activity', None)),
+                             purchase=data.get('customer', getattr(self.instance, 'customer', None)))
+        if self.instance is None:
+            from lanfia.services.vans import check_line_stock
+            check_line_stock(data.get('vendor_activity'), data.get('product_variant'), data.get('quantity'))
+        return data
 
     def create(self, validated_data):
         """
         Création d'une vente avec gestion atomique
         Le signal pre_save gérera automatiquement la mise à jour des quantités
         """
-        with transaction.atomic():
-            # Le signal pre_save s'occupera de tout
-            sale = Sale.objects.create(**validated_data)
-            return sale
+        from lanfia.services.vans import record_sale
+        return record_sale(Sale, validated_data)
     
     def update(self, instance, validated_data):
         """
@@ -1009,7 +1274,8 @@ class SaleSerializerPOS(serializers.ModelSerializer):
     format = serializers.CharField(source='product_variant.format.name', read_only=True)
     customer_name = serializers.CharField(source='customer.name', read_only=True)
     vendor_name = serializers.CharField(source='vendor.full_name', read_only=True)
-    
+    product_thumbnail = ThumbnailField(path='product_variant')
+
     class Meta:
         model = SalePOS
         fields = [
@@ -1027,19 +1293,32 @@ class SaleSerializerPOS(serializers.ModelSerializer):
             'vendor_name',
             'vendor_activity',
             'latitude',
-            'longitude'
+            'longitude',
+            'product_thumbnail',
         ]
         read_only_fields = ['created_at', 'updated_at', 'vendor']
+
+    def validate(self, data):
+        """Vente réservée au client qui a commandé quand le stock vient de sa commande (voir lanfia.services.network)."""
+        from lanfia.services.network import check_field_sale
+        request = self.context.get('request')
+        vendor = getattr(request.user, 'mobile_vendor', None) if request else None
+        if self.instance is None or 'customer' in data or 'vendor_activity' in data:
+            check_field_sale(vendor or getattr(self.instance, 'vendor', None),
+                             data.get('vendor_activity', getattr(self.instance, 'vendor_activity', None)),
+                             pos=data.get('customer', getattr(self.instance, 'customer', None)))
+        if self.instance is None:
+            from lanfia.services.vans import check_line_stock
+            check_line_stock(data.get('vendor_activity'), data.get('product_variant'), data.get('quantity'))
+        return data
 
     def create(self, validated_data):
         """
         Création d'une vente avec gestion atomique
         Le signal pre_save gérera automatiquement la mise à jour des quantités
         """
-        with transaction.atomic():
-            # Le signal pre_save s'occupera de tout
-            sale = SalePOS.objects.create(**validated_data)
-            return sale
+        from lanfia.services.vans import record_sale
+        return record_sale(SalePOS, validated_data)
     
     def update(self, instance, validated_data):
         """
@@ -1102,3 +1381,69 @@ class DistrictSerializer(serializers.ModelSerializer):
     
     def get_villes_count(self, obj):
         return obj.villes.count()
+    
+
+
+from rest_framework import serializers
+from .models import PortefeuillePOS, PointOfSale, UserProfile, User, Role
+
+class PortefeuillePOSSerializer(serializers.ModelSerializer):
+    # Lecture : objets POS complets
+    points_of_sale = PointOfSaleSerializer(many=True, read_only=True)
+
+    # Écriture : liste d'IDs
+    points_of_sale_ids = serializers.PrimaryKeyRelatedField(
+        queryset=PointOfSale.objects.all(),
+        many=True,
+        source='points_of_sale',
+        write_only=True,
+        required=False
+    )
+
+    pos_count = serializers.IntegerField(read_only=True)
+    utilisateurs_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PortefeuillePOS
+        fields = [
+            'id', 'name', 'description',
+            'points_of_sale',      # read_only
+            'points_of_sale_ids',  # write_only
+            'pos_count',
+            'utilisateurs_count',
+            'owner', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['owner', 'created_at', 'updated_at']
+
+    def get_utilisateurs_count(self, obj):
+        return obj.utilisateurs.count()
+
+    def validate_points_of_sale_ids(self, points_of_sale):
+        """Un portefeuille ne peut contenir que des points de vente du périmètre de son créateur."""
+        from .scoping import points_of_sale_for
+        allowed = set(points_of_sale_for(self.context['request'].user).values_list('id', flat=True))
+        if any(p.id not in allowed for p in points_of_sale):
+            raise serializers.ValidationError("Certains points de vente sont hors de votre périmètre.")
+        return points_of_sale
+
+    def create(self, validated_data):
+        points_of_sale = validated_data.pop('points_of_sale', [])
+        portefeuille = PortefeuillePOS.objects.create(
+            owner=self.context['request'].user,
+            **validated_data
+        )
+        if points_of_sale:
+            portefeuille.points_of_sale.set(points_of_sale)
+        return portefeuille
+
+    def update(self, instance, validated_data):
+        points_of_sale = validated_data.pop('points_of_sale', None)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+        instance.save()
+        if points_of_sale is not None:
+            instance.points_of_sale.set(points_of_sale)
+            # Mettre à jour les points_of_sale de tous les utilisateurs liés
+            for profile in instance.utilisateurs.all():
+                profile.points_of_sale.set(points_of_sale)
+        return instance

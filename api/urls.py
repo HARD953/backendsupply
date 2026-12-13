@@ -8,31 +8,30 @@ from .views import (
     RoleListCreateView, RoleDetailView,
     ProductListCreateView, ProductDetailView,
     StockMovementListCreateView, StockMovementDetailView,
-    OrderListCreateView, OrderDetailView,
+    OrderListCreateView, OrderDetailView, OrderOverviewView,
     DisputeListCreateView, DisputeDetailView,
     TokenListCreateView, TokenDetailView,
     TokenTransactionListCreateView, TokenTransactionDetailView,
-    NotificationListCreateView, NotificationDetailView,
+    NotificationListCreateView, NotificationDetailView, NotificationMarkAllReadView,
     DashboardView, StockOverviewView,PurchaseViewSetDataPOS,
-    ProductFormatListCreateView,ProductFormatDetailView, SaleViewSet,SaleViewSetPOS,
-    ProductVariantListCreateView, ProductVariantDetailView  # Nouveaux endpoints ajoutés
+    ProductFormatListCreateView,ProductFormatDetailView, SaleViewSet,SaleViewSetPOS,MobileVendorProfileGenericView,
+    ProductVariantListCreateView, ProductVariantDetailView,
 )
 from .views import MobileVendorViewSet, VendorActivityViewSet, VendorPerformanceViewSet, PurchaseViewSet,VendorActivitySummaryViewSet,PurchaseViewSetData
 
-from .views_rapports import (
+from .views_reports import (
     SalesAnalyticsView, InventoryStatusView,
     POSPerformanceView, CategorySalesView,
     SalesTrendView
 )
-#from .viewser import ReportViewSet, DashboardViewSet
-from .views import UserProfileViewSet
-from .views_per import VendorViewSet
-from .views1 import StatisticsViewSet
+from .views import UserProfileViewSet,PortefeuillePOSViewSet
+from .views_vendors import VendorViewSet
+from .views_statistics import StatisticsViewSet
 
-from .viewss import PointOfSaleViewSet
+from .views_points_of_sale import PointOfSaleViewSet
 
 from . import views
-from . import views4
+from .views_activations import CampaignViewSet, MissionViewSet, ProofViewSet
 
 # Création du routeur
 router = DefaultRouter()
@@ -53,9 +52,13 @@ router.register(r'districts', views.DistrictViewSet)
 router.register(r'villes', views.VilleViewSet)
 router.register(r'quartiers', views.QuartierViewSet)
 
+
 router.register(r'points-of-vente', PointOfSaleViewSet, basename='points-of-vente')
+router.register(r'portefeuilles', PortefeuillePOSViewSet, basename='portefeuille')
 
-
+router.register(r"activations/campaigns", CampaignViewSet, basename="activation-campaign")
+router.register(r"activations/missions", MissionViewSet, basename="activation-mission")
+router.register(r"activations/proofs", ProofViewSet, basename="activation-proof")
 
 urlpatterns = [
     # Dashboard
@@ -84,10 +87,6 @@ urlpatterns = [
     path('roles/', RoleListCreateView.as_view(), name='role-list-create'),
     path('roles/<int:pk>/', RoleDetailView.as_view(), name='role-detail'),
     
-    # # Utilisateurs
-    # path('users/', UserProfileListCreateView.as_view(), name='user-list-create'),
-    # path('users/<int:pk>/', UserProfileDetailView.as_view(), name='user-detail'),
-    
     # Produits
     path('products/', ProductListCreateView.as_view(), name='product-list-create'),
     path('products/<int:id>/', ProductDetailView.as_view(), name='product-detail'),
@@ -105,12 +104,10 @@ urlpatterns = [
     path('stock-movements/<int:id>/', StockMovementDetailView.as_view(), name='stock-movement-detail'),
     
     # Commandes
+    path('orders/overview/', OrderOverviewView.as_view(), name='order-overview'),
     path('orders/', OrderListCreateView.as_view(), name='order-list-create'),
     path('orders/<int:id>/', OrderDetailView.as_view(), name='order-detail'),
     
-    # Commandes
-    path('ordersitems/', OrderListCreateView.as_view(), name='orderitems-list-create'),
-    path('ordersitems/<int:id>/', OrderDetailView.as_view(), name='orderitems-detail'),
 
     # Litiges
     path('disputes/', DisputeListCreateView.as_view(), name='dispute-list-create'),
@@ -127,9 +124,8 @@ urlpatterns = [
     # Notifications
     path('notifications/', NotificationListCreateView.as_view(), name='notification-list-create'),
     path('notifications/<int:id>/', NotificationDetailView.as_view(), name='notification-detail'),
+    path('notifications/mark-all-read/', NotificationMarkAllReadView.as_view(), name='notification-mark-all-read'),
 
-    # Endpoint supplémentaire pour le 
-    path('mobile-vendors/dashboard/stats/', MobileVendorViewSet.as_view({'get': 'stats'}), name='mobile-vendors-dashboard-stats'),
 
     # Endpoint supplémentaire pour le rapports
     path('sales-analytics/', SalesAnalyticsView.as_view(), name='sales-analytics'),
@@ -145,8 +141,6 @@ urlpatterns = [
     path('statistics/points_of_sale_stats/', StatisticsViewSet.as_view({'get': 'points_of_sale_stats'})),
     path('statistics/mobile_vendors_stats/', StatisticsViewSet.as_view({'get': 'mobile_vendors_stats'})),
     path('statistics/products_stats/', StatisticsViewSet.as_view({'get': 'products_stats'})),
-    path('statistics/sales_timeseries/', StatisticsViewSet.as_view({'get': 'sales_timeseries'})),
-    path('statistics/performance_metrics/', StatisticsViewSet.as_view({'get': 'performance_metrics'})),
 
     path('statistics/purchase_stat/', StatisticsViewSet.as_view({'get': 'top_purchases_stats'})),
     path('statistics/top_purchase/', StatisticsViewSet.as_view({'get': 'top_purchases_by_vendor'})),
@@ -156,10 +150,8 @@ urlpatterns = [
     path('statistics/performance_chart/', StatisticsViewSet.as_view({'get': 'performance_chart'})),
     path('statistics/export_data/', StatisticsViewSet.as_view({'post': 'export_data'})),
 
-    path('me/', views4.get_current_user_profile, name='user-profile'),
-
-
-        # Endpoints pour le dashboard
+    # /api/me/ : voir configuration/urls.py (lecture et modification du profil).
+    path('mobile-vendor/profile-generic/', MobileVendorProfileGenericView.as_view(), name='mobile-vendor-profile-generic'),
 
     path('', include(router.urls)),
 ]

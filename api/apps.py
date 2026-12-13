@@ -6,3 +6,5 @@ class ApiConfig(AppConfig):
 
     def ready(self):
         import api.signals
+        from .access import install
+        install()  # contrôle d'accès par module sur toutes les vues de l'API

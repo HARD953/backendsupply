@@ -11,6 +11,8 @@ def update_point_of_sale_stats(sender, instance, **kwargs):
     """
     Met à jour les statistiques du point de vente lors des modifications de commandes
     """
+    if kwargs.get('raw'):  # chargement de données (loaddata) : rien à journaliser ni recalculer
+        return
     try:
         point_of_sale = instance.point_of_sale
         now = timezone.now()
@@ -52,7 +54,7 @@ def update_point_of_sale_stats(sender, instance, **kwargs):
             
     except Exception as e:
         # Loguer l'erreur mais ne pas bloquer l'application
-        print(f"Erreur lors de la mise à jour des stats du point de vente: {e}")
+        pass
 
 # # signals.py
 # from django.db.models.signals import pre_save, post_save

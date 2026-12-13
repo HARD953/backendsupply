@@ -4,7 +4,7 @@ from rest_framework.response import Response
 from .models import (
     Category, Supplier, PointOfSale, Permission, Role, UserProfile,
     Product, ProductVariant, StockMovement, Order, OrderItem, Dispute, 
-    Token, TokenTransaction, Notification,ProductFormat, SalePOS
+    Token, TokenTransaction, Notification,ProductFormat, SalePOS, PortefeuillePOS
 )
 from .serializers import (
     CategorySerializer, SupplierSerializer, PointOfSaleSerializer,
@@ -13,7 +13,7 @@ from .serializers import (
     OrderSerializer, OrderItemSerializer, DisputeSerializer, 
     TokenSerializer, TokenTransactionSerializer,
     NotificationSerializer, DashboardSerializer, StockOverviewSerializer,
-    ProductFormatSerializer,PointOfSaleSerializerCreate,SaleSerializerPOS
+    ProductFormatSerializer,PointOfSaleSerializerCreate,SaleSerializerPOS,PortefeuillePOS,PortefeuillePOSSerializer
 )
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
@@ -24,6 +24,11 @@ from django.utils import timezone
 from decimal import Decimal
 from rest_framework import serializers
 
+from rest_framework.exceptions import PermissionDenied
+
+from . import listings
+from .scoping import can_supervise, current_vendor, establishments_of, is_super_user, points_of_sale_for, stock_points_of_sale_for
+
 
 
 #SaleViewSet
@@ -32,117 +37,92 @@ from rest_framework import serializers
 class CategoryListCreateView(generics.ListCreateAPIView):
     queryset = Category.objects.all()
     serializer_class = CategorySerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [SearchFilter]
     search_fields = ['name']
 
 class CategoryDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Category.objects.all()
     serializer_class = CategorySerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 
 # Views existantes (inchangées sauf indication)
 class OrderItemListCreateView(generics.ListCreateAPIView):
     queryset = OrderItem.objects.all()
     serializer_class = OrderItemSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 class OrderItemDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = OrderItem.objects.all()
     serializer_class = OrderItemSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 
 # Views existantes (inchangées sauf indication)
 class ProductFormatListCreateView(generics.ListCreateAPIView):
     queryset = ProductFormat.objects.all()
     serializer_class = ProductFormatSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [SearchFilter]
     search_fields = ['name']
 
 class ProductFormatDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = ProductFormat.objects.all()
     serializer_class = ProductFormatSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 class SupplierListCreateView(generics.ListCreateAPIView):
     queryset = Supplier.objects.all()
     serializer_class = SupplierSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [SearchFilter]
     search_fields = ['name', 'email']
 
 class SupplierDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Supplier.objects.all() 
     serializer_class = SupplierSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 class PointOfSaleListCreateView(generics.ListCreateAPIView):
     serializer_class = PointOfSaleSerializerCreate
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter]
     filterset_fields = ['type', 'status', 'district', 'region', 'commune']
     search_fields = ['name', 'owner', 'email']
 
     def get_queryset(self):
-        """
-        Retourne uniquement les points de vente rattachés au profil de l'utilisateur connecté.
-        Pour les requêtes non authentifiées (readonly), retourne tous les points de vente.
-        """
-        if self.request.user.is_authenticated:
-            try:
-                # Récupère les points de vente via la relation ManyToMany du UserProfile
-                #return self.request.user.profile.points_of_sale.all()
-                return PointOfSale.objects.all()
-            except UserProfile.DoesNotExist:
-                # Si l'utilisateur n'a pas de profil, retourne un queryset vide
-                return PointOfSale.objects.none()
-        return PointOfSale.objects.all()
+        return points_of_sale_for(self.request.user)
 
-    def perform_create(self, serializer):
-        """
-        Lors de la création, associe le point de vente à l'utilisateur connecté
-        ET l'ajoute à ses points de vente dans le profil
-        """
-        point_of_sale = serializer.save(user=self.request.user)
-        
-        # Ajoute aussi le point de vente au profil de l'utilisateur
-        try:
-            profile = self.request.user.profile
-            profile.points_of_sale.add(point_of_sale)
-        except UserProfile.DoesNotExist:
-            # Crée le profil si il n'existe pas
-            profile = UserProfile.objects.create(user=self.request.user)
-            profile.points_of_sale.add(point_of_sale)
 
 class PointOfSaleDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = PointOfSale.objects.all()
     serializer_class = PointOfSaleSerializerCreate
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        return points_of_sale_for(self.request.user)
 
 class PermissionListView(generics.ListAPIView):
     queryset = Permission.objects.all()
     serializer_class = PermissionSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 class PermissionDetailView(generics.RetrieveAPIView):
     queryset = Permission.objects.all()
     serializer_class = PermissionSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 class RoleListCreateView(generics.ListCreateAPIView):
     queryset = Role.objects.all()
     serializer_class = RoleSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [SearchFilter]
     search_fields = ['name']
 
 class RoleDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Role.objects.all()
     serializer_class = RoleSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
 
 from rest_framework import viewsets, status, permissions
 from rest_framework.decorators import action
@@ -151,95 +131,178 @@ from django.contrib.auth.models import User
 from .models import UserProfile
 from .serializers import UserProfileSerializer
 
+# class UserProfileViewSet(viewsets.ModelViewSet):
+#     queryset = UserProfile.objects.all().select_related('user', 'role', 'owner')
+#     serializer_class = UserProfileSerializer
+#     permission_classes = [permissions.IsAuthenticated]
+
+#     def get_queryset(self):
+#         user = self.request.user
+#         if user.is_superuser:
+#             return self.queryset.all()
+#         return self.queryset.filter(owner=user)
+
+#     def create(self, request, *args, **kwargs):
+#         """
+#         Surcharge pour mieux capturer les erreurs
+#         """
+#         print("=== DEBUG DONNÉES RECUES ===")
+#         print("Content-Type:", request.content_type)
+#         print("Data:", request.data)
+#         print("POST:", request.POST)
+#         print("FILES:", request.FILES)
+#         print("============================")
+        
+#         # NE PAS accéder à request.body après avoir lu request.data
+#         # print("Body:", request.body)  # ← SUPPRIMER CETTE LIGNE
+        
+#         serializer = self.get_serializer(data=request.data)
+        
+#         try:
+#             serializer.is_valid(raise_exception=True)
+#             self.perform_create(serializer)
+#             return Response(serializer.data, status=status.HTTP_201_CREATED)
+            
+#         except Exception as e:
+#             print("Erreur détaillée:", str(e))
+#             print("Erreurs de validation:", serializer.errors)
+#             return Response(
+#                 {"detail": str(e), "errors": serializer.errors},
+#                 status=status.HTTP_400_BAD_REQUEST
+#             )
+
+#     def get_serializer_context(self):
+#         context = super().get_serializer_context()
+#         context['request'] = self.request
+#         return context
+        
+# class UserProfileDetailView(generics.RetrieveUpdateDestroyAPIView):
+#     serializer_class = UserProfileSerializer
+#     permission_classes = [permissions.IsAuthenticated]
+
+#     def get_queryset(self):
+#         user_profile = self.request.user.profile
+#         return UserProfile.objects.filter(
+#             points_of_sale__in=user_profile.points_of_sale.all(),
+#             establishment_name=user_profile.establishment_name
+#         ).select_related(
+#             'user', 'role'
+#         ).prefetch_related(
+#             'points_of_sale'
+#         )
+
+#     def perform_update(self, serializer):
+#         # On empêche la modification de l'établissement
+#         if 'establishment_name' in serializer.validated_data:
+#             serializer.validated_data.pop('establishment_name')
+            
+#         instance = serializer.save()
+        
+#         # Mise à jour automatique du POS principal si nécessaire
+#         if (instance.points_of_sale.count() == 1 and 
+#             instance.establishment_name and 
+#             instance.establishment_name != instance.points_of_sale.first().name):
+#             pos = instance.points_of_sale.first()
+#             pos.name = instance.establishment_name
+#             pos.phone = instance.establishment_phone
+#             pos.email = instance.establishment_email
+#             pos.address = instance.establishment_address
+#             pos.type = instance.establishment_type
+#             pos.save()
+
+
 class UserProfileViewSet(viewsets.ModelViewSet):
     queryset = UserProfile.objects.all().select_related('user', 'role', 'owner')
     serializer_class = UserProfileSerializer
     permission_classes = [permissions.IsAuthenticated]
-
+ 
     def get_queryset(self):
         user = self.request.user
         if user.is_superuser:
             return self.queryset.all()
+        # ⚠️ FIX : filtrer par owner seulement (pas par points_of_sale qui peut être vide)
         return self.queryset.filter(owner=user)
-
+ 
     def create(self, request, *args, **kwargs):
-        """
-        Surcharge pour mieux capturer les erreurs
-        """
-        print("=== DEBUG DONNÉES RECUES ===")
-        print("Content-Type:", request.content_type)
-        print("Data:", request.data)
-        print("POST:", request.POST)
-        print("FILES:", request.FILES)
-        print("============================")
-        
-        # NE PAS accéder à request.body après avoir lu request.data
-        # print("Body:", request.body)  # ← SUPPRIMER CETTE LIGNE
-        
         serializer = self.get_serializer(data=request.data)
-        
         try:
             serializer.is_valid(raise_exception=True)
             self.perform_create(serializer)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
-            
-        except Exception as e:
-            print("Erreur détaillée:", str(e))
-            print("Erreurs de validation:", serializer.errors)
+        except serializers.ValidationError as e:
             return Response(
-                {"detail": str(e), "errors": serializer.errors},
+                {"detail": "Données invalides.", "errors": e.detail},
                 status=status.HTTP_400_BAD_REQUEST
             )
-
+        except Exception as e:
+            return Response(
+                {"detail": str(e)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+ 
+    def update(self, request, *args, **kwargs):
+        """
+        ⚠️ FIX : partial=True par défaut pour les PUT aussi,
+        pour éviter que des champs manquants causent des erreurs.
+        """
+        kwargs['partial'] = True
+        return super().update(request, *args, **kwargs)
+ 
     def get_serializer_context(self):
         context = super().get_serializer_context()
         context['request'] = self.request
         return context
-        
+ 
+ 
 class UserProfileDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = UserProfileSerializer
     permission_classes = [permissions.IsAuthenticated]
-
+ 
     def get_queryset(self):
-        user_profile = self.request.user.profile
+        user = self.request.user
+        if user.is_superuser:
+            return UserProfile.objects.all().select_related('user', 'role').prefetch_related('points_of_sale')
+ 
+        # ⚠️ FIX : filtre simplifié, plus fiable
         return UserProfile.objects.filter(
-            points_of_sale__in=user_profile.points_of_sale.all(),
-            establishment_name=user_profile.establishment_name
-        ).select_related(
-            'user', 'role'
-        ).prefetch_related(
-            'points_of_sale'
-        )
-
+            owner=user
+        ).select_related('user', 'role').prefetch_related('points_of_sale')
+ 
+    def update(self, request, *args, **kwargs):
+        # ⚠️ FIX : toujours partial pour éviter les erreurs de champs requis manquants
+        kwargs['partial'] = True
+        return super().update(request, *args, **kwargs)
+ 
     def perform_update(self, serializer):
-        # On empêche la modification de l'établissement
-        if 'establishment_name' in serializer.validated_data:
-            serializer.validated_data.pop('establishment_name')
-            
+        # Empêcher la modification du nom d'établissement via ce endpoint
+        validated = serializer.validated_data
+        validated.pop('establishment_name', None)
+ 
         instance = serializer.save()
-        
-        # Mise à jour automatique du POS principal si nécessaire
-        if (instance.points_of_sale.count() == 1 and 
-            instance.establishment_name and 
-            instance.establishment_name != instance.points_of_sale.first().name):
+ 
+        # Mise à jour du POS principal si l'utilisateur n'en a qu'un
+        if (
+            instance.points_of_sale.count() == 1
+            and instance.establishment_name
+        ):
             pos = instance.points_of_sale.first()
-            pos.name = instance.establishment_name
-            pos.phone = instance.establishment_phone
-            pos.email = instance.establishment_email
-            pos.address = instance.establishment_address
-            pos.type = instance.establishment_type
-            pos.save()
+            if pos.name != instance.establishment_name:
+                pos.name = instance.establishment_name
+                pos.phone = instance.establishment_phone or pos.phone
+                pos.email = instance.establishment_email or pos.email
+                pos.address = instance.establishment_address or pos.address
+                pos.type = instance.establishment_type or pos.type
+                pos.save()
 
 class ProductListCreateView(generics.ListCreateAPIView):
     serializer_class = ProductSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter]
     filterset_fields = ['category', 'status']
     search_fields = ['name', 'sku']
 
     def get_queryset(self):
-        # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
+        user_pos = stock_points_of_sale_for(self.request.user)
         return Product.objects.filter(
             point_of_sale__in=user_pos
         ).select_related('category', 'supplier', 'point_of_sale')
@@ -247,9 +310,13 @@ class ProductListCreateView(generics.ListCreateAPIView):
     def perform_create(self, serializer):
         # Get the PointOfSale instance directly from validated_data
         point_of_sale = serializer.validated_data.get('point_of_sale')
-        
+        # Les produits se créent chez le distributeur principal ; secondaires, boutiques et pushcarts
+        # les reçoivent par transfert ou commande.
+        if point_of_sale is not None and point_of_sale.nature != 'distributeur_principal':
+            raise serializers.ValidationError(
+                {"point_of_sale": "Les produits se créent uniquement chez un distributeur principal."})
         if point_of_sale:
-            user_pos_ids = [pos.id for pos in self.request.user.profile.points_of_sale.all()]
+            user_pos_ids = list(stock_points_of_sale_for(self.request.user).values_list('id', flat=True))
             if point_of_sale.id not in user_pos_ids:
                 raise serializers.ValidationError(
                     {"point_of_sale": "Vous n'avez pas accès à ce point de vente"}
@@ -258,12 +325,12 @@ class ProductListCreateView(generics.ListCreateAPIView):
 
 class ProductDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = ProductSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     lookup_field = 'id'
 
     def get_queryset(self):
         # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
+        user_pos = stock_points_of_sale_for(self.request.user)
         return Product.objects.filter(
             point_of_sale__in=user_pos
         ).select_related('category', 'supplier', 'point_of_sale')
@@ -272,7 +339,7 @@ class ProductDetailView(generics.RetrieveUpdateDestroyAPIView):
         # Vérifier que le nouveau POS fait partie de ceux de l'utilisateur
         point_of_sale_id = serializer.validated_data.get('point_of_sale', {}).get('id')
         if point_of_sale_id:
-            user_pos_ids = [str(pos.id) for pos in self.request.user.profile.points_of_sale.all()]
+            user_pos_ids = [str(i) for i in stock_points_of_sale_for(self.request.user).values_list('id', flat=True)]
             if str(point_of_sale_id) not in user_pos_ids:
                 raise serializers.ValidationError(
                     {"point_of_sale": "Vous n'avez pas accès à ce point de vente"}
@@ -300,16 +367,23 @@ class StockMovementListCreateView(generics.ListCreateAPIView):
 
     def get_queryset(self):
         # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
+        user_pos = stock_points_of_sale_for(self.request.user)
         return StockMovement.objects.filter(
             product_variant__product__point_of_sale__in=user_pos
         ).select_related('product_variant__product', 'user').order_by('-date')
+
+    def list(self, request, *args, **kwargs):
+        # ?page= : historique paginé (écran Stock) ; sinon liste complète.
+        if not listings.wants_page(request.query_params):
+            return super().list(request, *args, **kwargs)
+        qs = self.filter_queryset(self.get_queryset()).order_by('-date', '-id')
+        return Response(listings.paginate(request.query_params, qs, lambda rows: self.get_serializer(rows, many=True).data))
 
     def get_serializer(self, *args, **kwargs):
         # Filtrer les ProductVariant disponibles pour l'utilisateur
         serializer = super().get_serializer(*args, **kwargs)
         if hasattr(serializer, 'fields') and 'product_variant_id' in serializer.fields:
-            user_pos = self.request.user.profile.points_of_sale.all()
+            user_pos = stock_points_of_sale_for(self.request.user)
             serializer.fields['product_variant_id'].queryset = ProductVariant.objects.filter(
                 product__point_of_sale__in=user_pos
             )
@@ -318,7 +392,7 @@ class StockMovementListCreateView(generics.ListCreateAPIView):
     def perform_create(self, serializer):
         # Vérifier que le produit fait partie d'un POS accessible
         product_variant = serializer.validated_data.get('product_variant')
-        user_pos_ids = [str(pos.id) for pos in self.request.user.profile.points_of_sale.all()]
+        user_pos_ids = [str(i) for i in stock_points_of_sale_for(self.request.user).values_list('id', flat=True)]
         
         if str(product_variant.product.point_of_sale.id) not in user_pos_ids:
             raise serializers.ValidationError(
@@ -334,7 +408,7 @@ class StockMovementDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def get_queryset(self):
         # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
+        user_pos = stock_points_of_sale_for(self.request.user)
         return StockMovement.objects.filter(
             product_variant__product__point_of_sale__in=user_pos
         ).select_related('product_variant__product', 'user')
@@ -343,7 +417,7 @@ class StockMovementDetailView(generics.RetrieveUpdateDestroyAPIView):
         # Vérifier que le nouveau produit fait partie d'un POS accessible
         product_variant = serializer.validated_data.get('product_variant')
         if product_variant:
-            user_pos_ids = [str(pos.id) for pos in self.request.user.profile.points_of_sale.all()]
+            user_pos_ids = [str(i) for i in stock_points_of_sale_for(self.request.user).values_list('id', flat=True)]
             if str(product_variant.product.point_of_sale.id) not in user_pos_ids:
                 raise serializers.ValidationError(
                     {"product_variant": "Vous n'avez pas accès à ce produit"}
@@ -352,38 +426,39 @@ class StockMovementDetailView(generics.RetrieveUpdateDestroyAPIView):
 
 class ProductVariantListCreateView(generics.ListCreateAPIView):
     serializer_class = ProductVariantSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter]
     filterset_fields = ['format']
     search_fields = ['barcode']
 
     def get_queryset(self):
-        # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
         return ProductVariant.objects.filter(
-            product__point_of_sale__in=user_pos
+            product__point_of_sale__in=stock_points_of_sale_for(self.request.user)
         ).select_related('product', 'format')
 
     def perform_create(self, serializer):
         # Vérifier que le produit parent fait partie d'un POS accessible
         product = serializer.validated_data.get('product')
-        user_pos_ids = [str(pos.id) for pos in self.request.user.profile.points_of_sale.all()]
+        user_pos_ids = [str(i) for i in stock_points_of_sale_for(self.request.user).values_list('id', flat=True)]
         
         if str(product.point_of_sale.id) not in user_pos_ids:
             raise serializers.ValidationError(
                 {"product": "Vous n'avez pas accès à ce produit"}
             )
+        if product.point_of_sale.nature != 'distributeur_principal':
+            raise serializers.ValidationError(
+                {"product": "Les produits et leurs formats se créent uniquement chez un distributeur principal."})
         
         serializer.save()
 
 class ProductVariantDetailView(generics.RetrieveUpdateDestroyAPIView):
     serializer_class = ProductVariantSerializer
-    permission_classes = [permissions.IsAuthenticatedOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated]
     lookup_field = 'id'
 
     def get_queryset(self):
         # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
+        user_pos = stock_points_of_sale_for(self.request.user)
         return ProductVariant.objects.filter(
             product__point_of_sale__in=user_pos
         ).select_related('product', 'format')
@@ -392,7 +467,7 @@ class ProductVariantDetailView(generics.RetrieveUpdateDestroyAPIView):
         # Vérifier que le nouveau produit parent fait partie d'un POS accessible
         product = serializer.validated_data.get('product')
         if product:
-            user_pos_ids = [str(pos.id) for pos in self.request.user.profile.points_of_sale.all()]
+            user_pos_ids = [str(i) for i in stock_points_of_sale_for(self.request.user).values_list('id', flat=True)]
             if str(product.point_of_sale.id) not in user_pos_ids:
                 raise serializers.ValidationError(
                     {"product": "Vous n'avez pas accès à ce produit"}
@@ -407,11 +482,40 @@ class OrderListCreateView(generics.ListCreateAPIView):
     search_fields = ['customer_name', 'customer_email']
 
     def get_queryset(self):
-        # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
-        return Order.objects.filter(
-            point_of_sale__in=user_pos
-        ).select_related('point_of_sale').prefetch_related('items')
+        from lanfia.services.orders import orders_visible_to
+        return orders_visible_to(self.request.user).select_related('point_of_sale', 'buyer_pos').prefetch_related('items', 'vendor_activities__vendor')
+
+    def create(self, request, *args, **kwargs):
+        # Les commandes passent par POST /orders/place/ (acheteur, fournisseur, réservation du stock)
+        return Response({'detail': "Utilisez « Passer une commande » (POST /api/orders/place/)."},
+                        status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def list(self, request, *args, **kwargs):
+        # ?page= : filtrée, triée et paginée en base (écran Commandes) ; sinon liste complète (applications).
+        if not listings.wants_page(request.query_params):
+            return super().list(request, *args, **kwargs)
+        qs = listings.filter_orders(self.get_queryset(), request.query_params)
+        qs = qs.prefetch_related('items__product_variant__product', 'items__product_variant__format')
+        return Response(listings.paginate(request.query_params, qs, lambda rows: self.get_serializer(rows, many=True).data))
+
+
+class OrderOverviewView(APIView):
+    """GET /orders/overview/ : indicateurs du module Commandes (toutes les commandes du périmètre)."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        from collections import Counter
+        from lanfia.services.orders import housekeeping, orders_visible_to
+        housekeeping()  # expire les commandes non confirmées et passe les commandes programmées (au plus toutes les 10 min)
+        qs = orders_visible_to(request.user)
+        data = listings.orders_overview(qs)
+        month = timezone.localdate().replace(day=1)
+        data['to_approve'] = qs.filter(approval_status='a_valider').count()
+        data['backorders'] = qs.filter(items__quantity_backorder__gt=0).exclude(status='cancelled').distinct().count()
+        data['cancel_reasons'] = [{'reason': r, 'count': n} for r, n in Counter(
+            qs.filter(status='cancelled', updated_at__date__gte=month).exclude(cancel_reason='')
+            .values_list('cancel_reason', flat=True)).most_common(8)]
+        return Response(data)
 
     def perform_create(self, serializer):
         # Récupérer le profil de l'utilisateur connecté comme customer
@@ -444,11 +548,18 @@ class OrderDetailView(generics.RetrieveUpdateDestroyAPIView):
     lookup_field = 'id'
 
     def get_queryset(self):
-        # Récupérer les POS de l'utilisateur connecté
-        user_pos = self.request.user.profile.points_of_sale.all()
-        return Order.objects.filter(
-            point_of_sale__in=user_pos
-        ).select_related('point_of_sale')
+        from lanfia.services.orders import orders_visible_to
+        return orders_visible_to(self.request.user).select_related('point_of_sale', 'buyer_pos')
+
+    def update(self, request, *args, **kwargs):
+        # Statut : POST /orders/<id>/status/ (effets sur le stock) ; le contenu d'une commande n'est plus modifié
+        return Response({'detail': "Changez le statut via POST /api/orders/<id>/status/."},
+                        status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def perform_destroy(self, instance):
+        if instance.status not in ('pending', 'cancelled'):
+            raise serializers.ValidationError({'status': "Seule une commande en attente ou annulée peut être supprimée."})
+        instance.delete()
 
     def perform_update(self, serializer):
         point_of_sale = serializer.validated_data.get('point_of_sale')
@@ -469,8 +580,19 @@ class OrderDetailView(generics.RetrieveUpdateDestroyAPIView):
         
         serializer.save()
 
+def disputes_for(user):
+    """Litiges visibles : tous pour l'équipe LanfiaLink, sinon ceux de ses commandes (vendeur ou acheteur) ou déposés par lui."""
+    qs = Dispute.objects.select_related('order', 'complainant')
+    if is_super_user(user):
+        return qs
+    mine = points_of_sale_for(user, market=False)
+    return qs.filter(Q(complainant=user) | Q(order__point_of_sale__in=mine) | Q(order__buyer_pos__in=mine)).distinct()
+
+
 class DisputeListCreateView(generics.ListCreateAPIView):
-    queryset = Dispute.objects.select_related('order', 'complainant')
+    def get_queryset(self):
+        return disputes_for(self.request.user)
+
     serializer_class = DisputeSerializer
     permission_classes = [permissions.IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter]
@@ -478,7 +600,9 @@ class DisputeListCreateView(generics.ListCreateAPIView):
     search_fields = ['description']
 
 class DisputeDetailView(generics.RetrieveUpdateDestroyAPIView):
-    queryset = Dispute.objects.select_related('order', 'complainant')
+    def get_queryset(self):
+        return disputes_for(self.request.user)
+
     serializer_class = DisputeSerializer
     permission_classes = [permissions.IsAuthenticated]
 
@@ -508,17 +632,37 @@ class TokenTransactionDetailView(generics.RetrieveAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
 class NotificationListCreateView(generics.ListCreateAPIView):
-    queryset = Notification.objects.select_related('user', 'related_order', 'related_product')
+    """Notifications de l'utilisateur connecté uniquement."""
     serializer_class = NotificationSerializer
     permission_classes = [permissions.IsAuthenticated]
     filter_backends = [DjangoFilterBackend, SearchFilter]
-    filterset_fields = ['user', 'type', 'is_read']
+    filterset_fields = ['type', 'is_read']
     search_fields = ['message']
 
+    def get_queryset(self):
+        return Notification.objects.filter(user=self.request.user).select_related(
+            'user', 'related_order', 'related_product'
+        )
+
+    def perform_create(self, serializer):
+        serializer.save(user=self.request.user)
+
+
 class NotificationDetailView(generics.RetrieveUpdateAPIView):
-    queryset = Notification.objects.select_related('user', 'related_order', 'related_product')
     serializer_class = NotificationSerializer
     permission_classes = [permissions.IsAuthenticated]
+    lookup_field = 'id'
+
+    def get_queryset(self):
+        return Notification.objects.filter(user=self.request.user)
+
+
+class NotificationMarkAllReadView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        updated = Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
+        return Response({'updated': updated})
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -548,13 +692,7 @@ class DashboardView(APIView):
         try:
             # Get POS associated with the user
             user_profile = UserProfile.objects.get(user=request.user)
-            user_pos = user_profile.points_of_sale.all()
-            if not user_pos.exists():
-                return Response(
-                    {"error": "Aucun point de vente associé à cet utilisateur"},
-                    status=status.HTTP_403_FORBIDDEN
-                )
-
+            user_pos = points_of_sale_for(request.user, market=False)
             today = timezone.now().date()
             yesterday = today - timedelta(days=1)
             this_month = today.replace(day=1)
@@ -616,7 +754,7 @@ class DashboardView(APIView):
             for order in recent_orders:
                 cumulative_activities.append({
                     'action': f"Commande {order.id} créée",
-                    'user': order.customer.user.username if order.customer and order.customer.user else 'Unknown',
+                    'user': (order.customer.establishment_name or order.customer.user.get_full_name()) if order.customer and order.customer.user else '—',
                     'time': (timezone.now() - order.created_at).total_seconds() // 60,
                     'icon': 'ShoppingCart',
                     'color': 'bg-purple-100'
@@ -675,7 +813,8 @@ class DashboardView(APIView):
                     },
                     {
                         'title': 'Revenus Mensuels',
-                        'value': f"₣ {revenue_this_month:,.2f}",
+                        'value': str(int(round(revenue_this_month or 0))),
+                        'unit': 'FCFA',
                         'change': revenue_change,
                         'color': 'bg-purple-100 border-purple-200',
                         'icon': 'Coins'
@@ -750,7 +889,7 @@ class DashboardView(APIView):
                 for order in recent_orders:
                     recent_activities.append({
                         'action': f"Commande {order.id} créée",
-                        'user': order.customer.user.username if order.customer and order.customer.user else 'Unknown',
+                        'user': (order.customer.establishment_name or order.customer.user.get_full_name()) if order.customer and order.customer.user else '—',
                         'time': (timezone.now() - order.created_at).total_seconds() // 60,
                         'icon': 'ShoppingCart',
                         'color': 'bg-purple-100'
@@ -809,7 +948,8 @@ class DashboardView(APIView):
                         },
                         {
                             'title': 'Revenus Mensuels',
-                            'value': f"₣ {revenue_this_month:,.2f}",
+                            'value': str(int(round(revenue_this_month or 0))),
+                        'unit': 'FCFA',
                             'change': revenue_change,
                             'color': 'bg-purple-100 border-purple-200',
                             'icon': 'Coins'
@@ -835,7 +975,15 @@ class DashboardView(APIView):
             # Initialize and validate serializer
             serializer = DashboardSerializer(data=data)
             serializer.is_valid(raise_exception=True)
-            return Response(serializer.data, status=status.HTTP_200_OK)
+            payload = dict(serializer.data)
+            # Santé du Merchant Graph et agents (le détail des recommandations est sur /intelligence/agents/)
+            from lanfia.services import intelligence
+            payload['merchant_graph_health'] = intelligence.graph_health(user_pos)
+            payload['agents'] = [
+                {k: v for k, v in agent.items() if k != 'items'}
+                for agent in intelligence.agents(user_pos, is_super_user(request.user))
+            ]
+            return Response(payload, status=status.HTTP_200_OK)
 
         except UserProfile.DoesNotExist:
             return Response(
@@ -863,13 +1011,7 @@ class StockOverviewView(APIView):
     def get(self, request):
         try:
             user_profile = UserProfile.objects.get(user=request.user)
-            user_pos = user_profile.points_of_sale.all()
-
-            if not user_pos.exists():
-                return Response(
-                    {"error": "Aucun point de vente associé à cet utilisateur"},
-                    status=status.HTTP_403_FORBIDDEN
-                )
+            user_pos = stock_points_of_sale_for(request.user)
 
             today = timezone.now().date()
 
@@ -994,6 +1136,23 @@ class MobileVendorViewSet(viewsets.ModelViewSet):
             return MobileVendorDetailSerializer
         return MobileVendorSerializer
 
+    def get_queryset(self):
+        """Superviseur : commerciaux rattachés à ses points de vente (tous pour SuperU) ; commercial : lui-même."""
+        qs = super().get_queryset()
+        user = self.request.user
+        if is_super_user(user):
+            return qs
+        if can_supervise(user):
+            # Rattachés à ses points de vente, ou liés à l'un d'eux (vendeur-livreur partagé)
+            mine = points_of_sale_for(user)
+            return qs.filter(Q(point_of_sale__in=mine) | Q(distributors__in=mine)).distinct()
+        return qs.filter(user=user)
+
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method not in ('GET', 'HEAD', 'OPTIONS') and not can_supervise(request.user):
+            raise PermissionDenied("Seuls les superviseurs peuvent créer ou modifier des commerciaux.")
+
     def retrieve(self, request, *args, **kwargs):
         # Récupération normale de l'objet
         instance = self.get_object()
@@ -1024,6 +1183,12 @@ class MobileVendorViewSet(viewsets.ModelViewSet):
         data['purchases'] = purchase_serializer.data
         
         return Response(data)
+
+    @action(detail=False, methods=['get'], url_path='sales-overview')
+    def sales_overview(self, request):
+        """Ventes POS et achats Pushcart de tous les commerciaux visibles (?point_of_sale=), agrégés en base."""
+        vendors = self.filter_queryset(self.get_queryset()).order_by().values('pk')
+        return Response(listings.vendors_sales_overview(vendors))
 
     @action(detail=True, methods=['get'])
     def stats(self, request, pk=None):
@@ -1083,7 +1248,6 @@ class VendorActivityViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        print("Issssssssa")
         # Vérification stricte - l'utilisateur doit être authentifié ET avoir un vendeur associé
         if not self.request.user.is_authenticated or self.request.user.is_anonymous:
             return queryset.none()
@@ -1091,12 +1255,7 @@ class VendorActivityViewSet(viewsets.ModelViewSet):
         try:
             # Récupérer le vendeur associé à l'utilisateur connecté
             vendor = self.request.user.mobile_vendor
-            print("maman")
-            print(vendor)
-            print("papa")
             queryset = queryset.filter(vendor=vendor)
-            print(queryset)
-            print("maman")
         except MobileVendor.DoesNotExist:
             return queryset.none()
         except AttributeError:
@@ -1116,6 +1275,8 @@ class VendorActivityViewSet(viewsets.ModelViewSet):
     #     serializer.save(quantity_restante=quantity_assignes)
 
     def perform_create(self, serializer):
+        from lanfia.services.vans import check_assignment
+        check_assignment(serializer.validated_data.get('related_order'))  # une commande en tournée ne se confie pas
         quantity_assignes = serializer.validated_data.get('quantity_assignes', 0)
         instance = serializer.save()
         instance.quantity_restante = quantity_assignes
@@ -1214,41 +1375,78 @@ class VendorPerformanceViewSet(viewsets.ModelViewSet):
 
 
 from rest_framework.permissions import IsAuthenticated
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from .models import Purchase, MobileVendor
 from .serializers import PurchaseSerializer
 from datetime import datetime, date, timedelta
 
 class PurchaseViewSet(viewsets.ModelViewSet):
     """
-    ViewSet pour gérer les opérations CRUD sur le modèle Purchase
+    ViewSet pour gérer les opérations CRUD sur le modèle Purchase.
+ 
+    - POST   /purchases/       -> création (perform_create)
+    - PATCH  /purchases/{id}/  -> mise à jour partielle (perform_update)
+    - PUT    /purchases/{id}/  -> mise à jour complète (perform_update)
+    - GET    /purchases/       -> liste
+    - GET    /purchases/{id}/  -> détail
     """
     queryset = Purchase.objects.all()
     serializer_class = PurchaseSerializer
     permission_classes = [IsAuthenticated]
-
+ 
+    def _get_vendor(self):
+        try:
+            return MobileVendor.objects.get(user=self.request.user)
+        except MobileVendor.DoesNotExist:
+            raise ValidationError(
+                {"detail": "Aucun vendeur ambulant associé à cet utilisateur."}
+            )
+ 
     def perform_create(self, serializer):
         """
-        Associe automatiquement le vendeur connecté lors de la création
+        Associe automatiquement le vendeur connecté lors de la création.
         """
-        try:
-            # Récupère le MobileVendor associé à l'utilisateur connecté
-            vendor = MobileVendor.objects.get(user=self.request.user)
-        except MobileVendor.DoesNotExist:
-            raise ValidationError({"detail": "Aucun vendeur ambulant associé à cet utilisateur."})
-        
+        vendor = self._get_vendor()
         serializer.save(vendor=vendor)
-
+ 
+    def perform_update(self, serializer):
+        """
+        Empêche un vendeur de modifier un pushcard qui ne lui appartient pas,
+        et interdit de changer le vendeur associé via la mise à jour
+        (ex: quelqu'un qui enverrait 'vendor' dans le payload PATCH).
+        """
+        purchase = self.get_object()
+        vendor = self._get_vendor()
+ 
+        if purchase.vendor_id != vendor.id:
+            raise PermissionDenied(
+                "Vous ne pouvez modifier que vos propres pushcards."
+            )
+ 
+        # On force le vendeur d'origine, on ignore toute tentative
+        # de le changer depuis le payload envoyé par le client.
+        serializer.save(vendor=purchase.vendor)
+ 
     def get_queryset(self):
         """
-        Filtre optionnel par vendeur si 'vendor_id' est fourni dans les paramètres
+        Filtre optionnel par vendeur si 'vendor_id' est fourni dans les
+        paramètres, et filtre optionnel par état du branding via
+        'etat_branding' (ex: ?etat_branding=mauvais).
         """
         queryset = super().get_queryset()
+        if not can_supervise(self.request.user):
+            # Un commercial ne voit que ses propres pushcards
+            queryset = queryset.filter(vendor__user=self.request.user)
         vendor_id = self.request.query_params.get('vendor_id')
+        etat_branding = self.request.query_params.get('etat_branding')
+ 
         if vendor_id:
             queryset = queryset.filter(vendor_id=vendor_id)
+        if etat_branding:
+            queryset = queryset.filter(etat_branding=etat_branding)
+ 
         return queryset.order_by('-purchase_date')
-    
+     
 
 # views.py
 from django.shortcuts import get_object_or_404
@@ -1259,6 +1457,18 @@ from django.utils import timezone
 from datetime import datetime
 from rest_framework import status
 
+def sales_scope(qs, user):
+    """
+    Ventes terrain visibles : superviseur de l'équipe LanfiaLink → toutes ; compte établissement → celles des
+    commerciaux de son réseau ; sinon ses propres ventes.
+    """
+    if is_super_user(user):
+        return qs
+    if establishments_of(user).exists():
+        return qs.filter(vendor__point_of_sale__in=points_of_sale_for(user, market=False))
+    return qs if can_supervise(user) else qs.filter(vendor__user=user)
+
+
 class SaleViewSet(viewsets.ModelViewSet):
     serializer_class = SaleSerializer
     permission_classes = [IsAuthenticated]
@@ -1267,9 +1477,8 @@ class SaleViewSet(viewsets.ModelViewSet):
         """
         Retourne uniquement les ventes de l'utilisateur connecté
         """
-        #return Sale.objects.filter(vendor=self.request.user.mobile_vendor)
-        
-        return Sale.objects.all()
+        qs = Sale.objects.all()
+        return sales_scope(qs, self.request.user)
 
     def perform_create(self, serializer):
         """
@@ -1374,7 +1583,7 @@ class SaleViewSet(viewsets.ModelViewSet):
                 )
         else:
             # Utiliser l'utilisateur connecté par défaut
-            vendor = self.request.user.mobile_vendor
+            vendor = current_vendor(self.request.user)
         
         # Récupérer le queryset de base filtré par vendeur
         queryset = VendorActivity.objects.filter(vendor=vendor)
@@ -1488,7 +1697,7 @@ class SaleViewSet(viewsets.ModelViewSet):
                 )
         else:
             # Utiliser l'utilisateur connecté par défaut
-            vendor = self.request.user.mobile_vendor
+            vendor = current_vendor(self.request.user)
         
         # Récupérer les dates de début et fin depuis les paramètres de requête
         start_date_param = request.query_params.get('start_date')
@@ -1695,7 +1904,7 @@ def get_customer_sales(request):
         end_datetime = timezone.make_aware(datetime.combine(end_date, datetime.max.time()))
         
         # Récupérer les points de vente de l'utilisateur connecté
-        user_points_of_sale = request.user.profile.points_of_sale.all()
+        user_points_of_sale = points_of_sale_for(request.user)
         
         # Récupérer les MobileVendor associés à ces points de vente
         vendors = MobileVendor.objects.filter(point_of_sale__in=user_points_of_sale)
@@ -1920,7 +2129,7 @@ def get_point_of_sale_orders_simple(request):
         end_date = datetime.strptime(end_date_str, '%Y-%m-%d') if end_date_str else timezone.now().date()
         
         # Récupérer les points de vente de l'utilisateur avec les statistiques de commandes
-        points_of_sale = PointOfSale.objects.all().prefetch_related(
+        points_of_sale = points_of_sale_for(user).prefetch_related(
             'orders__items'
         ).annotate(
             total_orders_count=Count('orders', filter=Q(orders__date__gte=start_date, orders__date__lte=end_date)),
@@ -1955,7 +2164,7 @@ def get_point_of_sale_orders_simple(request):
                 'avatar_url': avatar_url,
                 'turnover': float(pos.turnover),
                 'monthly_orders': pos.monthly_orders,
-                'evaluation_score': float(pos.evaluation_score),
+                # 'evaluation_score': float(pos.evaluation_score),
                 'registration_date': pos.registration_date.isoformat() if pos.registration_date else None,
                 'orders_summary': {
                     'total_orders': pos.total_orders_count or 0,
@@ -1992,7 +2201,7 @@ from rest_framework.response import Response
 from django.db.models import Sum, Count, F, Avg
 from django.db import models
 from .models import Purchase, Sale, ProductVariant, Product
-from .serializers_rapports import (
+from .serializers_reports import (
     PurchaseSummarySerializer, 
     SaleDetailSerializer,
     ProductVariantDetailSerializer,PurchaseSummarySerializerPOS
@@ -2000,8 +2209,10 @@ from .serializers_rapports import (
 
 class PurchaseViewSetData(viewsets.ModelViewSet):
     """
-    ViewSet pour gérer les achats avec statistiques des ventes
+    Prospects (clients pushcart) avec statistiques des ventes, en lecture seule.
+    Superviseur : tous ; commercial : les siens ; autres comptes : aucun.
     """
+    http_method_names = ['get', 'head', 'options']
     queryset = Purchase.objects.all()
     serializer_class = PurchaseSummarySerializer
 
@@ -2020,8 +2231,8 @@ class PurchaseViewSetData(viewsets.ModelViewSet):
             'purchases__product_variant__product',
             'purchases__product_variant__format'
         )
-        
-        return queryset
+        user = self.request.user
+        return queryset if can_supervise(user) else queryset.filter(vendor__user=user)
 
     @action(detail=True, methods=['get'])
     def sales_details(self, request, pk=None):
@@ -2085,8 +2296,9 @@ class PurchaseViewSetData(viewsets.ModelViewSet):
 
 class PurchaseViewSetDataPOS(viewsets.ModelViewSet):
     """
-    ViewSet pour gérer les achats avec statistiques des ventes
+    Points de vente avec statistiques des ventes, en lecture seule, limités au périmètre de l'utilisateur.
     """
+    http_method_names = ['get', 'head', 'options']
     queryset = PointOfSale.objects.all()
     serializer_class = PurchaseSummarySerializerPOS
 
@@ -2094,7 +2306,9 @@ class PurchaseViewSetDataPOS(viewsets.ModelViewSet):
         """
         Retourne les purchases avec les statistiques agrégées des sales
         """
-        queryset = PointOfSale.objects.annotate(
+        # Ventes aux boutiques : les pushcarts ont leur propre rapport (clients pushcart / prospects)
+        queryset = PointOfSale.objects.filter(
+            id__in=points_of_sale_for(self.request.user).values('id')).exclude(type='pushcart').annotate(
             total_sales_amount=Sum('purchasespos__total_amount', default=0),
             total_sales_quantity=Sum('purchasespos__quantity', default=0),
             sales_count=Count('purchasespos'),
@@ -2174,9 +2388,8 @@ class SaleViewSetPOS(viewsets.ModelViewSet):
         """
         Retourne uniquement les ventes de l'utilisateur connecté
         """
-        #return Sale.objects.filter(vendor=self.request.user.mobile_vendor)
-        
-        return SalePOS.objects.all()
+        qs = SalePOS.objects.all()
+        return sales_scope(qs, self.request.user)
 
     def perform_create(self, serializer):
         """
@@ -2193,13 +2406,29 @@ class SaleViewSetPOS(viewsets.ModelViewSet):
             # If the MobileVendor instance doesn't exist for this user
             raise serializers.ValidationError({"error": "Profil vendeur mobile non trouvé pour cet utilisateur"})
         
+        self._check_customer(serializer)
         serializer.save(vendor=vendor_instance)
         
+
+    def _check_customer(self, serializer):
+        """Le PDV client doit faire partie du périmètre du commercial (cf. scoping.points_of_sale_for)."""
+        customer = serializer.validated_data.get("customer")
+        if not customer or points_of_sale_for(self.request.user).filter(pk=customer.pk).exists():
+            return
+        # Commande d'une boutique confiée à ce vendeur-livreur (même hors de ses communes) : il livre ce client-là
+        from lanfia.services.network import reserved_buyer
+        activity = serializer.validated_data.get("vendor_activity")
+        if activity is not None and activity.vendor.user_id == self.request.user.id:
+            reserved = reserved_buyer(activity)
+            if reserved is not None and reserved.pk == customer.pk:
+                return
+        raise PermissionDenied("Ce point de vente n'est pas dans votre périmètre.")
 
     def perform_update(self, serializer):
         """
         Met à jour une vente et ajuste le stock
         """
+        self._check_customer(serializer)
         # Sauvegarder l'ancienne quantité pour ajuster le stock
         old_quantity = self.get_object().quantity
         
@@ -2281,7 +2510,7 @@ class SaleViewSetPOS(viewsets.ModelViewSet):
                 )
         else:
             # Utiliser l'utilisateur connecté par défaut
-            vendor = self.request.user.mobile_vendor
+            vendor = current_vendor(self.request.user)
         
         # Récupérer le queryset de base filtré par vendeur
         queryset = VendorActivity.objects.filter(vendor=vendor)
@@ -2397,7 +2626,7 @@ class SaleViewSetPOS(viewsets.ModelViewSet):
                 )
         else:
             # Utiliser l'utilisateur connecté par défaut
-            vendor = self.request.user.mobile_vendor
+            vendor = current_vendor(self.request.user)
         
         # Récupérer les dates de début et fin depuis les paramètres de requête
         start_date_param = request.query_params.get('start_date')
@@ -2606,3 +2835,30 @@ class QuartierViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, SearchFilter]
     filterset_fields = ['ville']
     search_fields = ['nom']
+
+
+class PortefeuillePOSViewSet(viewsets.ModelViewSet):
+    queryset = PortefeuillePOS.objects.all().prefetch_related('points_of_sale', 'utilisateurs')
+    serializer_class = PortefeuillePOSSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        user = self.request.user
+        if user.is_superuser:
+            return self.queryset.all()
+        return self.queryset.filter(owner=user)
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context['request'] = self.request
+        return context
+
+class MobileVendorProfileGenericView(generics.RetrieveUpdateAPIView):
+    """
+    Version utilisant les vues génériques de DRF
+    """
+    serializer_class = MobileVendorSerializer
+    permission_classes = [permissions.IsAuthenticated]
+    
+    def get_object(self):
+        return get_object_or_404(MobileVendor, user=self.request.user)

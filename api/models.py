@@ -1,8 +1,14 @@
-from django.db import models
-from django.contrib.auth.models import User
-from django.utils import timezone
+import hashlib
+import json
+import math
 import uuid
-from rest_framework.exceptions import ValidationError
+from datetime import timedelta
+
+from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
+from django.db import models, transaction
+from django.utils import timezone
 
 class Category(models.Model):
     """
@@ -38,35 +44,169 @@ class Supplier(models.Model):
         verbose_name = "Fournisseur"
         verbose_name_plural = "Fournisseurs"
 
-from django.db import models
-from django.contrib.auth.models import User
-from django.core.validators import MinValueValidator, MaxValueValidator
+class EtatBranding(models.TextChoices):
+    """
+    Qualificatifs disponibles pour l'état du branding d'un pushcard.
+    La valeur (à gauche) est stockée en base, le libellé (à droite)
+    est ce qui s'affiche côté humain / admin Django.
+    """
+    BON = 'bon', 'Bon'
+    MOYEN = 'moyen', 'Moyen'
+    MAUVAIS = 'mauvais', 'Mauvais'
+
+
+def compute_terrain_scores(p):
+    """
+    Score A  – Branding & visibilité média        (max 25)
+    Score D  – Potentiel commercial terrain        (max 40)
+    Score E  – Environnement stratégique           (max 35)
+    Score global = A + D + E                       (max 100)
+
+    Le potentiel est déduit du score global (OUTPUT, jamais input).
+
+    Références scientifiques intégrées :
+      - Huff (1964)       → flux / chalandise → affluence, facade_metres
+      - Hotelling (1929)  → pression concurrentielle → nb_concurrents
+      - Applebaum (1966)  → profil socio-éco → classe_quartier
+      - Reichheld (1990)  → récurrence / stabilité → anciennete_annees
+      - Rossiter (1997)   → OTS / visibilité façade → facade_metres, visibilite
+    """
+    nb_operateurs = sum([p.moov, p.orange, p.mtn, p.wave])
+    p.digitalisation = nb_operateurs * 25
+    # ── Score A : Branding & OTS (max 25) ────────────────────────────────
+    # Rossiter & Percy (1997) : OTS = exposition potentielle au message.
+    # Traduit ici par la façade visible + le statut de branding.
+    a = 0
+    if p.brander:
+        a += 12                          # PDV déjà activé = preuve de valeur média
+    if p.facade_metres >= 6:
+        a += 8                           # grande façade = fort OTS
+    elif p.facade_metres >= 3:
+        a += 4
+    if p.visibilite >= 70:
+        a += 5                           # note terrain confirme la visibilité
+    elif p.visibilite >= 40:
+        a += 2
+    p.score_a = min(a, 25)
+
+    # ── Score D : Potentiel commercial (max 40) ───────────────────────────
+    # Uniquement ce que l'agent constate sur place. Le CA et les commandes par mois déclarés ne comptent
+    # plus : ils ne sont pas fiables (déclaratifs, rarement vérifiables).
+    # Huff (1964) : l'emplacement fait l'attractivité.
+    # Hotelling (1929) : moins de concurrents = meilleure position relative.
+    # Reichheld (1990) : ancienneté = stabilité et fidélisation.
+    d = 0
+
+    # Position voie (Huff)
+    if p.grande_voie:
+        d += 12
+
+    # Pression concurrentielle (Hotelling)
+    concurrents_bonus = {'aucun': 14, 'un_deux': 7, 'trois_plus': 0}
+    d += concurrents_bonus.get(p.nb_concurrents, 0)
+
+    # Ancienneté (Reichheld)
+    if p.anciennete_annees >= 5:
+        d += 14
+    elif p.anciennete_annees >= 2:
+        d += 7
+
+    p.score_d = min(d, 40)
+
+    # ── Score E : Environnement stratégique (max 35) ──────────────────────
+    # Huff (1964) : attractivité liée à l'accessibilité et au flux.
+    # Applebaum (1966) : profil socio-éco détermine le potentiel de vente.
+    e = 0
+
+    # Accessibilité et affluence terrain (Huff)
+    e += round(p.accessibilite  * 0.10)   # max 10
+    e += round(p.affluence      * 0.08)   # max 8
+
+    # Classe socio-économique du quartier (Applebaum)
+    classe_bonus = {'aise': 10, 'mixte': 5, 'populaire': 2}
+    e += classe_bonus.get(p.classe_quartier, 0)
+
+    # Digitalisation (activation rapide = valeur opérationnelle)
+    e += round(p.digitalisation * 0.07)   # max 7
+
+    p.score_e = min(e, 35)
+
+    # ── Score global ──────────────────────────────────────────────────────
+    p.score_global = p.score_a + p.score_d + p.score_e
+
+    # ── Potentiel déduit du score global (OUTPUT) ─────────────────────────
+    if p.score_global >= 80:
+        p.potentiel = 'premium'
+    elif p.score_global >= 65:
+        p.potentiel = 'fort_potentiel'
+    elif p.score_global >= 45:
+        p.potentiel = 'developpement'
+    else:
+        p.potentiel = 'standard'
+
+    # ── Éligibilités ──────────────────────────────────────────────────────
+    p.eligibilite_branding    = (p.score_global >= 50) and (not p.brander)
+    p.eligibilite_exclusivite = p.score_global >= 70
+    p.eligibilite_activation  = p.score_global >= 60
+
+    # ── GPS valide (coordonnées Côte d'Ivoire) ────────────────────────────
+    p.gps_valid = (
+        p.latitude  is not None and
+        p.longitude is not None and
+        4.0  <= p.latitude  <= 10.5 and
+        -8.5 <= p.longitude <= -3.0
+    )
+
+    # ── Fiche complète ────────────────────────────────────────────────────
+    p.fiche_complete = bool(
+        p.name and p.owner and p.address and
+        p.commune and p.district and p.region and
+        p.phone and p.gps_valid
+    )
 
 
 class PointOfSale(models.Model):
 
     TYPE_CHOICES = [
-        ('boutique', 'Boutique'),
-        ('supermarche', 'Supermarché'),
-        ('superette', 'Supérette'),
-        ('epicerie', 'Épicerie'),
-        ('demi_grossiste', 'Demi-Grossiste'),
-        ('grossiste', 'Grossiste'),
+        ('boutique',      'Boutique'),
+        ('supermarche',   'Supermarché'),
+        ('superette',     'Supérette'),
+        ('epicerie',      'Épicerie'),
+        ('demi_grossiste','Demi-Grossiste'),
+        ('grossiste',     'Grossiste'),
+        ('pushcart',      'Pushcart (ambulant)'),
+    ]
+
+    # Pushcarts : mêmes libellés que la collecte « Clients pushcart » de l'app Commerce
+    PUSHCART_TYPE_CHOICES = [
+        ('pushcart', 'Pushcart'),
+        ('toptop',   'TopTop'),
+        ('owner',    'Owner'),
     ]
 
     STATUS_CHOICES = [
-        ('actif', 'Actif'),
-        ('suspendu', 'Suspendu'),
+        ('actif',      'Actif'),
+        ('suspendu',   'Suspendu'),
         ('en_attente', 'En attente'),
     ]
 
-    # FIX 1 : ordre logique métier standard → developpement → fort_potentiel → premium
-    # Le front attend : "Standard", "Développement", "Fort potentiel", "Premium"
     POTENTIEL_CHOICES = [
         ('standard',      'Standard'),
         ('developpement', 'Développement'),
         ('fort_potentiel','Fort potentiel'),
         ('premium',       'Premium'),
+    ]
+
+    CLASSE_QUARTIER_CHOICES = [
+        ('populaire', 'Populaire'),
+        ('mixte',     'Mixte'),
+        ('aise',      'Aisé'),
+    ]
+
+    NB_CONCURRENTS_CHOICES = [
+        ('aucun',     'Aucun'),
+        ('un_deux',   '1 à 2'),
+        ('trois_plus','3 et plus'),
     ]
 
     # ── Relation utilisateur ──────────────────────────────────────────────────
@@ -89,24 +229,41 @@ class PointOfSale(models.Model):
     quartier  = models.CharField(max_length=100, blank=True, default='')
 
     # ── Catégorisation ────────────────────────────────────────────────────────
-    type      = models.CharField(max_length=50, choices=TYPE_CHOICES)
-    status    = models.CharField(max_length=20, choices=STATUS_CHOICES, default='en_attente')
-    potentiel = models.CharField(max_length=30, choices=POTENTIEL_CHOICES, default='standard')
+    type   = models.CharField(max_length=50, choices=TYPE_CHOICES)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='en_attente')
+    nature = models.CharField(max_length=200, verbose_name="Nature Etablissement")
+    # Calculé automatiquement — jamais saisi manuellement
+    potentiel = models.CharField(
+        max_length=30, choices=POTENTIEL_CHOICES, default='standard', editable=False
+    )
 
     # ── Commerce ──────────────────────────────────────────────────────────────
     registration_date = models.DateField()
     turnover          = models.DecimalField(max_digits=15, decimal_places=2, default=0.00,
                                             verbose_name="CA annuel")
-    # FIX 4 : monthly_turnover = caMensuel côté front
     monthly_turnover  = models.DecimalField(max_digits=15, decimal_places=2, default=0.00,
                                             verbose_name="CA mensuel")
     monthly_orders    = models.PositiveIntegerField(default=0)
-    evaluation_score  = models.FloatField(default=0.0)
 
     # ── Branding ──────────────────────────────────────────────────────────────
     brander        = models.BooleanField(default=False, verbose_name="Est brandé")
     branding_image = models.ImageField(upload_to='branding/', blank=True, null=True)
     marque_brander = models.CharField(max_length=200, blank=True, null=True)
+
+    # ── Réseau de distribution ────────────────────────────────────────────────
+    # Distributeurs (nature distributeur_principal / distributeur_secondaire) : établissement propriétaire.
+    establishment = models.ForeignKey('lanfia.Client', null=True, blank=True, on_delete=models.SET_NULL,
+                                      related_name='distributors', verbose_name="Établissement")
+    # Distributeur secondaire : le principal qui l'approvisionne
+    parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL,
+                               related_name='secondaries', verbose_name="Distributeur principal")
+
+    # ── Pushcart (commerce ambulant) : localisé à sa base de stationnement ───
+    pushcart_type = models.CharField(max_length=20, choices=PUSHCART_TYPE_CHOICES, blank=True, default='')
+    pushcart_base = models.CharField(max_length=200, blank=True, default='',
+                                     verbose_name="Base / lieu de stationnement habituel")
+    etat_branding = models.CharField(max_length=10, choices=EtatBranding.choices, blank=True, default='',
+                                     verbose_name="État du branding")
 
     # ── Indicateurs analytiques (0-100) ──────────────────────────────────────
     visibilite     = models.PositiveIntegerField(
@@ -115,8 +272,30 @@ class PointOfSale(models.Model):
         default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
     affluence      = models.PositiveIntegerField(
         default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
+    
+    moov    = models.BooleanField(default=False)
+    orange = models.BooleanField(default=False)
+    mtn  = models.BooleanField(default=False)
+    wave  = models.BooleanField(default=False)
+
     digitalisation = models.PositiveIntegerField(
         default=0, validators=[MinValueValidator(0), MaxValueValidator(100)])
+
+    # ── Nouveaux champs terrain (Huff / Hotelling / Applebaum) ───────────────
+    nb_concurrents   = models.CharField(
+        max_length=20, choices=NB_CONCURRENTS_CHOICES,
+        default='aucun', verbose_name="Concurrents à 300m"
+    )
+    classe_quartier  = models.CharField(
+        max_length=20, choices=CLASSE_QUARTIER_CHOICES,
+        default='populaire', verbose_name="Classe socio-éco du quartier"
+    )
+    anciennete_annees = models.PositiveIntegerField(
+        default=0, verbose_name="Ancienneté du PDV (années)"
+    )
+    facade_metres    = models.FloatField(
+        default=0.0, verbose_name="Façade visible (mètres linéaires)"
+    )
 
     # ── Scores calculés A / D / E ────────────────────────────────────────────
     score_a      = models.PositiveIntegerField(default=0, verbose_name="Score A – Branding & média (max 25)")
@@ -129,86 +308,63 @@ class PointOfSale(models.Model):
     eligibilite_exclusivite = models.BooleanField(default=False)
     eligibilite_activation  = models.BooleanField(default=False)
 
+
     # ── Qualité de collecte ───────────────────────────────────────────────────
     gps_valid      = models.BooleanField(default=False)
     fiche_complete = models.BooleanField(default=False)
     grande_voie    = models.BooleanField(default=False)
 
     # ── Agent collecteur ──────────────────────────────────────────────────────
-    # FIX 2 : un seul champ agent_name — le serializer l'expose
-    #         aussi sous la clé "agent" pour le front
     agent_name    = models.CharField(max_length=200, blank=True, null=True)
     date_collecte = models.DateField(blank=True, null=True)
+
+    # ── Merchant Graph : identité persistante, fraîcheur, consentement ───────
+    # Identifiant marchand durable, indépendant de l'agent, du téléphone ou de la campagne.
+    merchant_id = models.CharField(max_length=20, unique=True, null=True, blank=True, editable=False)
+    last_verified_at = models.DateTimeField(null=True, blank=True, verbose_name="Dernière vérification terrain")
+    verification_source = models.CharField(
+        max_length=20, blank=True, default='',
+        choices=[('recensement', 'Recensement'), ('visite', 'Visite terrain'),
+                 ('transaction', 'Transaction'), ('declaration', 'Déclaration')],
+    )
+    confidence = models.PositiveSmallIntegerField(
+        default=0, validators=[MaxValueValidator(100)], verbose_name="Niveau de confiance (0-100)"
+    )
+    consent_data_sharing = models.BooleanField(
+        default=False, verbose_name="Consentement au partage avec les partenaires"
+    )
+    consent_date = models.DateTimeField(null=True, blank=True)
+    merged_into = models.ForeignKey(
+        'self', null=True, blank=True, on_delete=models.SET_NULL, related_name='merged_duplicates',
+        verbose_name="Fusionné dans (doublon)",
+    )
 
     # ── Timestamps ────────────────────────────────────────────────────────────
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        verbose_name          = "Point de vente"
-        verbose_name_plural   = "Points de vente"
-        ordering              = ['-created_at']
+        verbose_name        = "Point de vente"
+        verbose_name_plural = "Points de vente"
+        ordering            = ['-created_at']
 
     def __str__(self):
         return f"{self.name} ({self.commune})"
 
-    # ── Calcul automatique des scores à chaque save() ────────────────────────
     def compute_scores(self):
-        """
-        Calcule score_a, score_d, score_e, score_global
-        et les flags éligibilités + gps_valid + fiche_complete.
-        Appelé dans save().
-        """
+        """Scores A/D/E, potentiel et éligibilités : voir compute_terrain_scores (aussi utilisée par les migrations)."""
+        compute_terrain_scores(self)
 
-        # ── Score A : Branding & disponibilité média (max 25) ────────────────
-        a = 0
-        if self.brander:
-            a += 15
-        if self.visibilite >= 70:
-            a += 10
-        elif self.visibilite >= 40:
-            a += 5
-        self.score_a = min(a, 25)
-
-        # ── Score D : Potentiel commercial (max 40) ───────────────────────────
-        d = {'premium': 40, 'fort_potentiel': 30, 'developpement': 20, 'standard': 10}.get(self.potentiel, 10)
-        if self.grande_voie:
-            d = min(d + 5, 40)
-        self.score_d = min(d, 40)
-
-        # ── Score E : Environnement stratégique (max 35) ──────────────────────
-        e  = round(self.accessibilite  * 0.15)
-        e += round(self.affluence      * 0.12)
-        e += round(self.digitalisation * 0.08)
-        self.score_e = min(e, 35)
-
-        # ── Score global ──────────────────────────────────────────────────────
-        self.score_global = self.score_a + self.score_d + self.score_e
-
-        # ── Éligibilités ──────────────────────────────────────────────────────
-        # eligibilite_branding : PDV non brandé avec un score suffisant
-        self.eligibilite_branding    = (self.score_global >= 50) and (not self.brander)
-        self.eligibilite_exclusivite = self.score_global >= 70
-        self.eligibilite_activation  = self.score_global >= 60
-
-        # ── GPS valide (coordonnées cohérentes Côte d'Ivoire) ─────────────────
-        self.gps_valid = (
-            self.latitude  is not None and
-            self.longitude is not None and
-            4.0  <= self.latitude  <= 10.5 and
-            -8.5 <= self.longitude <= -3.0
-        )
-
-        # ── Fiche complète ────────────────────────────────────────────────────
-        self.fiche_complete = bool(
-            self.name and self.owner and self.address and
-            self.commune and self.district and self.region and
-            self.phone and self.gps_valid
-        )
+    @staticmethod
+    def build_merchant_id(pk):
+        return f"LL-CI-{pk:07d}"
 
     def save(self, *args, **kwargs):
         self.compute_scores()
         super().save(*args, **kwargs)
+        if not self.merchant_id:
+            self.merchant_id = self.build_merchant_id(self.pk)
+            type(self).objects.filter(pk=self.pk).update(merchant_id=self.merchant_id)
 
 
 class PointOfSalePhoto(models.Model):
@@ -265,18 +421,54 @@ class Role(models.Model):
     tableau = models.BooleanField(default=False, verbose_name="Tableau de bord")
     distributeurs = models.BooleanField(default=False, verbose_name="Distributeurs")
     commerciaux = models.BooleanField(default=False, verbose_name="Commerciaux")
-    prospects = models.BooleanField(default=False, verbose_name="Prospects")
+    prospects = models.BooleanField(default=False, verbose_name="Ventes terrain")
     positions = models.BooleanField(default=False, verbose_name="Positions")
     createcommande = models.BooleanField(default=False, verbose_name="Createcommande")
     vuecommande = models.BooleanField(default=False, verbose_name="Vuecommande")
     inventaire = models.BooleanField(default=False, verbose_name="Inventaire")
     commande = models.BooleanField(default=False, verbose_name="Commandes")
-    utilisateur = models.BooleanField(default=False, verbose_name="Utilisateurs")
+    utilisateur = models.BooleanField(default=False, verbose_name="Comptes & accès")
     analytique = models.BooleanField(default=False, verbose_name="Analytiques")
     geolocalisation = models.BooleanField(default=False, verbose_name="Geolocalisations")
     configuration = models.BooleanField(default=False, verbose_name="Configurations")
-    dashboard_analytique = models.BooleanField(default=False, verbose_name="Dashboard_analytique")
+    dashboard_analytique = models.BooleanField(default=False, verbose_name="Analyse des points de vente")
+    intelligence = models.BooleanField(default=False, verbose_name="Intelligence IA")
+    activations = models.BooleanField(default=False, verbose_name="Activations")
+    paiements = models.BooleanField(default=False, verbose_name="Paiements")
+    financement = models.BooleanField(default=False, verbose_name="Financement")
+    conformite = models.BooleanField(default=False, verbose_name="Conformité & Branding")
+    api = models.BooleanField(default=False, verbose_name="API & Intégrations")
+    disponibilite = models.BooleanField(default=False, verbose_name="Disponibilité produits")
+    ciblage = models.BooleanField(default=False, verbose_name="Ciblage & tournées")
+    qualite = models.BooleanField(default=False, verbose_name="Qualité des données")
+    clients = models.BooleanField(default=False, verbose_name="Établissements")
+    marche = models.BooleanField(default=False, verbose_name="Points de vente & pushcarts")
     permissions = models.ManyToManyField(Permission, related_name='roles')
+    # Actions permises par module, en plus de la consultation (le droit de menu ci-dessus) :
+    # {"inventaire": {"create": true, "update": true, "delete": false, "export": true}, ...}
+    rights = models.JSONField(default=dict, blank=True, verbose_name="Droits d'action par module")
+
+    ACTIONS = ('create', 'update', 'delete', 'export')
+
+    def can(self, module, action):
+        """
+        Consultation = droit de menu ; actions = droit de menu ET action cochée.
+        Module dont les actions n'ont jamais été réglées : tout est permis (comportement historique).
+        """
+        if not getattr(self, module, False):
+            return False
+        actions = (self.rights or {}).get(module)
+        return action == 'view' or actions is None or bool(actions.get(action))
+
+    # Droits d'accès aux onglets du dashboard (même noms côté front)
+    # (createcommande, vuecommande, geolocalisation et qualite : anciens droits sans écran, voir migration 0016)
+    MENU_PERMISSIONS = [
+        'tableau', 'distributeurs', 'commerciaux', 'prospects', 'positions',
+        'inventaire', 'commande', 'utilisateur',
+        'analytique', 'configuration', 'dashboard_analytique',
+        'intelligence', 'activations', 'paiements', 'financement', 'conformite', 'api',
+        'disponibilite', 'ciblage', 'clients', 'marche',
+    ]
 
     def __str__(self):
         return self.name
@@ -288,6 +480,43 @@ class Role(models.Model):
 
 def today_date():
     return timezone.now().date()
+
+
+class PortefeuillePOS(models.Model):
+    """
+    Portefeuille regroupant plusieurs Points de Vente.
+    Un utilisateur est ensuite lié à un portefeuille.
+    """
+    name = models.CharField(max_length=200, verbose_name="Nom du portefeuille")
+    description = models.TextField(blank=True, null=True, verbose_name="Description")
+    points_of_sale = models.ManyToManyField(
+        PointOfSale,
+        related_name='portefeuilles',
+        blank=True,
+        verbose_name="Points de vente"
+    )
+    owner = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='portefeuilles',
+        verbose_name="Créateur"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Portefeuille POS"
+        verbose_name_plural = "Portefeuilles POS"
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return self.name
+
+    @property
+    def pos_count(self):
+        return self.points_of_sale.count()
 
 class UserProfile(models.Model):
     """
@@ -316,9 +545,24 @@ class UserProfile(models.Model):
     avatar = models.ImageField(upload_to='avatars/', blank=True, null=True)
     points_of_sale = models.ManyToManyField(PointOfSale, related_name='users', blank=True)
 
+        # ← NOUVEAU : lien vers le portefeuille
+    # Applications ouvertes à ce compte (vérifié à la connexion, voir api/auth_views.py)
+    access_dashboard = models.BooleanField(default=True, verbose_name="Accès dashboard")
+    access_terrain = models.BooleanField(default=True, verbose_name="Accès app Terrain")
+    access_commerce = models.BooleanField(default=True, verbose_name="Accès app Commerce")
+
+    portefeuille = models.ForeignKey(
+        PortefeuillePOS,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='utilisateurs',
+        verbose_name="Portefeuille POS"
+    )
+
     # Informations directes de l'établissement
     establishment_name = models.CharField(
-        max_length=200, 
+        max_length=200, blank=True, default='', 
         verbose_name="Nom de l'établissement"
     )
     establishment_phone = models.CharField(
@@ -333,10 +577,10 @@ class UserProfile(models.Model):
         verbose_name="Email établissement"
     )
     establishment_address = models.TextField(
-        verbose_name="Adresse établissement"
+        blank=True, default='', verbose_name="Adresse établissement"
     )
     establishment_type = models.CharField(
-        max_length=50, 
+        max_length=50, blank=True, default='', 
         verbose_name="Type d'établissement"
     )
     establishment_registration_date = models.DateField(
@@ -344,16 +588,6 @@ class UserProfile(models.Model):
         default=today_date
     )
 
-    def __str__(self):
-        return f"{self.user.username} - {self.establishment_name}"
-
-    class Meta:
-        verbose_name = "Profil utilisateur"
-        verbose_name_plural = "Profils utilisateurs"
-
-    def save(self, *args, **kwargs):
-        """Méthode pour synchroniser éventuellement avec un POS existant"""
-        super().save(*args, **kwargs)
         
     def __str__(self):
         return f"{self.user.username} ({self.role.name if self.role else 'No Role'})"
@@ -361,7 +595,6 @@ class UserProfile(models.Model):
     class Meta:
         verbose_name = "Profil utilisateur"
         verbose_name_plural = "Profils utilisateurs"
-
 
 
 class ProductFormat(models.Model):
@@ -413,13 +646,22 @@ class ProductVariant(models.Model):
     Modèle pour les variantes de produits (différents formats avec leurs propres stocks et prix)
     """
     product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name='variants')
+    # Variante reçue par transfert : celle du distributeur principal dont elle provient
+    source_variant = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL,
+                                       related_name='transferred_copies')
     format = models.ForeignKey(ProductFormat, on_delete=models.SET_NULL, null=True, blank=True)
+    # Stock disponible (vendable). Le stock réservé par les commandes pas encore parties reste physiquement au
+    # dépôt : en dépôt = disponible + réservé (c'est ce que compte un inventaire).
     current_stock = models.PositiveIntegerField(default=0)
+    reserved_stock = models.PositiveIntegerField(default=0, verbose_name="Réservé par des commandes")
     min_stock = models.PositiveIntegerField(default=0)
     max_stock = models.PositiveIntegerField(default=0)
     price = models.DecimalField(max_digits=10, decimal_places=2)
     barcode = models.CharField(max_length=50, blank=True, null=True, unique=True)
     image = models.ImageField(upload_to='product_variants/', blank=True, null=True)
+    # Encombrement d'une unité vendue : sert à vérifier qu'un chargement tient dans le véhicule (lanfia.services.fleet)
+    unit_weight_kg = models.DecimalField(max_digits=8, decimal_places=3, null=True, blank=True, verbose_name="Poids unitaire (kg)")
+    unit_volume_l = models.DecimalField(max_digits=8, decimal_places=3, null=True, blank=True, verbose_name="Volume unitaire (litres)")
 
     def save(self, *args, **kwargs):
         # Mise à jour automatique du statut du produit parent
@@ -434,6 +676,11 @@ class ProductVariant(models.Model):
             product.status = 'en_stock'
         product.save()
         super().save(*args, **kwargs)
+
+    @property
+    def on_hand(self):
+        """Stock physiquement au dépôt : disponible + réservé par des commandes pas encore parties."""
+        return self.current_stock + self.reserved_stock
 
     def __str__(self):
         return f"{self.product.name} - {self.format.name if self.format else 'Sans format'}"
@@ -477,6 +724,13 @@ class StockMovement(models.Model):
     date = models.DateTimeField(default=timezone.now)
     reason = models.TextField(blank=True, null=True)
     user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='stock_movements')
+    # Opération qui a fait bouger le stock (une seule, sauf commande d'un secondaire livrée par transfert : les deux)
+    order = models.ForeignKey('Order', null=True, blank=True, on_delete=models.SET_NULL, related_name='stock_movements')
+    transfer = models.ForeignKey('StockTransfer', null=True, blank=True, on_delete=models.SET_NULL, related_name='movements')
+    supplier_order = models.ForeignKey('lanfia.SupplierOrder', null=True, blank=True, on_delete=models.SET_NULL,
+                                       related_name='stock_movements')
+    stock_count = models.ForeignKey('lanfia.StockCount', null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name='stock_movements')
     created_at = models.DateTimeField(auto_now_add=True)
 
     def save(self, *args, **kwargs):
@@ -521,13 +775,35 @@ class Order(models.Model):
         related_name='orders',
         verbose_name="Client"
     )
+    # Vendeur : le distributeur (ou le PDV) qui livre la commande
     point_of_sale = models.ForeignKey(PointOfSale, on_delete=models.CASCADE, related_name='orders')
+    # Acheteur : la boutique qui passe commande (app commerçant, réassort, financement de stock)
+    buyer_pos = models.ForeignKey(PointOfSale, on_delete=models.SET_NULL, null=True, blank=True,
+                                  related_name='purchase_orders', verbose_name="Boutique acheteuse")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='pending')
+    # « dotation » : stock chargé dans le camion d'un commercial (pas une vente à un client)
+    KINDS = [('commande', 'Commande'), ('dotation', 'Chargement camion')]
+    kind = models.CharField(max_length=10, choices=KINDS, default='commande')
+    # Reliquat : commande créée pour livrer ce qui manquait à une autre
+    backorder_of = models.ForeignKey('self', null=True, blank=True, on_delete=models.SET_NULL, related_name='backorders')
+    # Validation par un responsable au-delà d'un montant (règles de commande du fournisseur)
+    APPROVALS = [('', 'Sans validation'), ('a_valider', 'À valider'), ('validee', 'Validée'), ('refusee', 'Refusée')]
+    approval_status = models.CharField(max_length=10, choices=APPROVALS, blank=True, default='')
+    approved_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    approved_at = models.DateTimeField(null=True, blank=True)
+    approval_note = models.CharField(max_length=255, blank=True, default='')
+    cancel_reason = models.CharField(max_length=255, blank=True, default='', verbose_name="Motif d'annulation")
+    cancelled_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    # Le stock réservé a quitté le dépôt (départ en tournée ou livraison)
+    stock_released_at = models.DateTimeField(null=True, blank=True)
     total = models.DecimalField(max_digits=15, decimal_places=2)
     date = models.DateField()
     delivery_date = models.DateField(blank=True, null=True)
     priority = models.CharField(max_length=20, choices=PRIORITY_CHOICES, default='medium')
     notes = models.TextField(blank=True, null=True)
+    # Effets sur le stock (voir lanfia/services/orders.py) : sortie chez le vendeur, entrée chez l'acheteur
+    stock_out_at = models.DateTimeField(null=True, blank=True, verbose_name="Stock sorti chez le vendeur le")
+    stock_in_at = models.DateTimeField(null=True, blank=True, verbose_name="Stock entré chez l'acheteur le")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -549,6 +825,10 @@ class OrderItem(models.Model):
     price = models.DecimalField(max_digits=10, decimal_places=2)
     total = models.DecimalField(max_digits=10, decimal_places=2)
     quantity_affecte = models.PositiveIntegerField(default=0)
+    # Quantité reçue par l'acheteur (écart éventuel à la livraison)
+    quantity_received = models.PositiveIntegerField(null=True, blank=True)
+    # Reliquat : quantité encore due au client (manquait au stock à la commande, ou pas reçue à la livraison)
+    quantity_backorder = models.PositiveIntegerField(default=0)
     
     def save(self, *args, **kwargs):
         # Calcul du total
@@ -558,27 +838,33 @@ class OrderItem(models.Model):
         if self.quantity_affecte > self.quantity:
             raise ValidationError("La quantité affectée ne peut pas dépasser la quantité commandée")
         
-        # Si c'est une nouvelle instance (création)
+        # Réservation chez le vendeur : un mouvement de stock rattaché à la commande (traçable)
         if self.pk is None:
-            # Décrémenter le stock de la variante
-            if self.product_variant:
-                self.product_variant.current_stock -= self.quantity
-                self.product_variant.save()
+            if self.product_variant and self.quantity:
+                self._move('sortie', self.quantity, f"Commande #{self.order_id} : réservation")
         else:
-            # Si c'est une mise à jour, gérer la différence de quantité
             old_item = OrderItem.objects.get(pk=self.pk)
             if old_item.quantity != self.quantity and self.product_variant:
-                quantity_diff = old_item.quantity - self.quantity
-                self.product_variant.current_stock += quantity_diff
-                self.product_variant.save()
-        
+                diff = self.quantity - old_item.quantity
+                self._move('sortie' if diff > 0 else 'entree', abs(diff), f"Commande #{self.order_id} : quantité modifiée")
+
         super().save(*args, **kwargs)
 
+    def _move(self, kind, quantity, reason):
+        """Réserver (sortie du disponible, + réservé) ou rendre (entrée au disponible, − réservé)."""
+        from django.db.models import F
+        from django.db.models.functions import Greatest
+        from lanfia.services.events import current_user
+        StockMovement.objects.create(product_variant=self.product_variant, type=kind, quantity=quantity,
+                                     order_id=self.order_id, user=current_user(), reason=reason)
+        delta = quantity if kind == 'sortie' else -quantity
+        ProductVariant.objects.filter(pk=self.product_variant_id).update(reserved_stock=Greatest(F('reserved_stock') + delta, 0))
+        self.product_variant.refresh_from_db(fields=['current_stock', 'reserved_stock'])
+
     def delete(self, *args, **kwargs):
-        # Restaurer le stock lors de la suppression
-        if self.product_variant:
-            self.product_variant.current_stock += self.quantity
-            self.product_variant.save()
+        # Article retiré : la quantité réservée revient au vendeur
+        if self.product_variant and self.quantity:
+            self._move('entree', self.quantity, f"Commande #{self.order_id} : article retiré")
         super().delete(*args, **kwargs)
 
     def affecter_quantite(self, quantite):
@@ -719,10 +1005,13 @@ class Notification(models.Model):
         verbose_name_plural = "Notifications"
 
 
-from django.db import models
-from django.contrib.auth.models import User
-from django.utils import timezone
-import uuid
+def vendors_of(distributors):
+    """Vendeurs-livreurs qui travaillent pour ces distributeurs : rattachés (dépôt principal) ou liés."""
+    from django.db.models import Q
+    if isinstance(distributors, (int, str)) or hasattr(distributors, 'pk'):
+        distributors = [distributors]
+    return MobileVendor.objects.filter(Q(point_of_sale__in=distributors) | Q(distributors__in=distributors)).distinct()
+
 
 class MobileVendor(models.Model):
     """
@@ -758,6 +1047,9 @@ class MobileVendor(models.Model):
         related_name='mobile_vendors',
         verbose_name="Point de vente associé"
     )
+    # Vendeur-livreur partagé : autres distributeurs pour lesquels il vend et livre (son dépôt principal reste point_of_sale)
+    distributors = models.ManyToManyField('PointOfSale', blank=True, related_name='linked_vendors',
+                                          verbose_name="Autres distributeurs")
     first_name = models.CharField(max_length=100)
     last_name = models.CharField(max_length=100)
     phone = models.CharField(max_length=20, unique=True)
@@ -776,8 +1068,6 @@ class MobileVendor(models.Model):
     notes = models.TextField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-    first_name = models.CharField(max_length=100)
-    last_name = models.CharField(max_length=100)
     
     class Meta:
         verbose_name = "Vendeur ambulant"
@@ -791,6 +1081,11 @@ class MobileVendor(models.Model):
     @property
     def full_name(self):
         return f"{self.first_name} {self.last_name}"
+
+    def distributor_ids(self):
+        """Dépôt principal d'abord, puis les autres distributeurs auxquels il est lié."""
+        ids = [self.point_of_sale_id] if self.point_of_sale_id else []
+        return ids + [i for i in self.distributors.values_list('id', flat=True) if i not in ids]
 
     def update_performance(self):
         """Méthode pour calculer et mettre à jour la performance du vendeur"""
@@ -848,9 +1143,6 @@ class MobileVendor(models.Model):
         return self.calculate_performance(start_date, end_date)
 
 # models.py
-from django.db import models, transaction
-from django.core.exceptions import ValidationError
-from django.utils import timezone
 
 class VendorActivity(models.Model):
     """
@@ -903,7 +1195,6 @@ class VendorActivity(models.Model):
         # CORRECTION : Initialiser quantity_restante SI nécessaire
         if self.quantity_assignes > 0 and self.quantity_restante == 0 and self.quantity_sales == 0:
             self.quantity_restante = self.quantity_assignes
-            print(f"🔧 Initialisation dans clean(): {self.quantity_restante}")
         
         # Si c'est un réapprovisionnement, s'assurer que quantity_restante est initialisée
         if (self.activity_type == 'stock_replenishment' and 
@@ -942,21 +1233,17 @@ class VendorActivity(models.Model):
             if self.quantity_restante == 0 and self.quantity_sales == 0:
                 # Cas : nouvelle activité, pas encore de ventes
                 self.quantity_restante = self.quantity_assignes
-                print(f"🔧 Initialisation quantity_restante: {self.quantity_restante}")
             elif self.quantity_restante > self.quantity_assignes:
                 # Cas : incohérence détectée
                 self.quantity_restante = max(0, self.quantity_assignes - self.quantity_sales)
-                print(f"🔧 Correction quantity_restante: {self.quantity_restante}")
         
         # Validation avant sauvegarde
         try:
             self.clean()
         except ValidationError as e:
-            print(f"❌ Validation error in save: {e}")
             # Essayons de corriger automatiquement
             if "Incohérence" in str(e):
                 self.quantity_restante = max(0, self.quantity_assignes - self.quantity_sales)
-                print(f"🔧 Auto-correction: quantity_restante = {self.quantity_restante}")
             else:
                 raise e
         
@@ -967,13 +1254,11 @@ class VendorActivity(models.Model):
             self.quantity_assignes > 0 and
             self.related_order):
             
-            print(f"🔧 Création activité réapprovisionnement - Quantité: {self.quantity_assignes}")
             
             # VÉRIFICATION PRÉALABLE : Est-ce qu'il y a au moins un article qui peut être affecté ?
             peut_etre_affecte = any(item.quantite_restante() > 0 for item in self.related_order.items.all())
             if not peut_etre_affecte:
                 error_msg = "ABANDON : Aucun article dans la commande ne nécessite une affectation (tous sont déjà complètement affectés)"
-                print(f"❌ {error_msg}")
                 raise ValidationError(error_msg)
             
             # Sauvegarder d'abord pour avoir un ID
@@ -982,12 +1267,9 @@ class VendorActivity(models.Model):
             # Ensuite affecter la quantité aux articles
             try:
                 self.affecter_quantite_commande()
-                print(f"✅ Activité créée avec SUCCÈS")
                 
             except ValidationError as e:
-                print(f"❌ ERREUR CRITIQUE lors de l'affectation: {e}")
                 # En cas d'erreur, supprimer l'instance créée
-                print("🗑️ Suppression de l'activité créée à cause de l'échec de l'affectation")
                 self.delete()
                 raise ValidationError(f"Échec de la création de l'activité : {e}")
                 
@@ -1000,20 +1282,16 @@ class VendorActivity(models.Model):
         Affecte la quantité assignée aux articles de la commande
         """
         if not self.related_order:
-            print("❌ Aucune commande liée")
             raise ValidationError("Aucune commande liée pour l'affectation")
             
-        print(f"🔧 Début affectation - Quantité à affecter: {self.quantity_assignes}")
         
         order_items = self.related_order.items.all()
         if not order_items.exists():
-            print("❌ Aucun article dans la commande")
             raise ValidationError("La commande liée ne contient aucun article")
             
         quantite_restante_apres_affectation = self.quantity_assignes
         total_affecte = 0
         
-        print(f"📦 Nombre d'articles dans la commande: {order_items.count()}")
         
         for item in order_items:
             if quantite_restante_apres_affectation <= 0:
@@ -1021,24 +1299,20 @@ class VendorActivity(models.Model):
                 
             # Vérifier si l'article a besoin d'être affecté
             quantite_restante_item = item.quantite_restante()
-            print(f"   📋 Article {item.id}: {quantite_restante_item} unités restantes à affecter")
             
             if quantite_restante_item > 0:
                 quantite_a_affecter = min(quantite_restante_apres_affectation, quantite_restante_item)
                 
-                print(f"   ➕ Article {item.id}: affectation de {quantite_a_affecter} unités")
                 
                 try:
                     # Affecter la quantité à l'article
                     item.affecter_quantite(quantite_a_affecter)
                     quantite_restante_apres_affectation -= quantite_a_affecter
                     total_affecte += quantite_a_affecter
-                    print(f"   ✅ Affecté: {quantite_a_affecter}, Reste à affecter: {quantite_restante_apres_affectation}")
                 except ValidationError as e:
-                    print(f"   ❌ Erreur d'affectation pour l'article {item.id}: {e}")
                     continue
             else:
-                print(f"   ⏭️ Article {item.id}: déjà complètement affecté, passage au suivant")
+                pass
         
         # CORRECTION CRITIQUE : Si AUCUNE unité n'a pu être affectée, on lève une exception
         if total_affecte == 0:
@@ -1049,21 +1323,16 @@ class VendorActivity(models.Model):
                 f"- La commande ne contient pas d'articles nécessitant une affectation "
                 f"- Les quantités restantes des articles sont nulles"
             )
-            print(f"❌ {error_msg}")
             raise ValidationError(error_msg)
         
         # Mettre à jour la quantité restante
         self.quantity_restante = quantite_restante_apres_affectation
-        print(f"🔧 Affectation terminée avec SUCCÈS:")
-        print(f"   ✅ Total affecté: {total_affecte} unités sur {self.quantity_assignes}")
-        print(f"   📊 Quantité restante après affectation: {self.quantity_restante}")
         
         # Sauvegarder la quantité restante mise à jour
         super().save(update_fields=['quantity_restante'])
         
         if quantite_restante_apres_affectation > 0:
             warning_msg = f"{quantite_restante_apres_affectation} unités n'ont pas pu être affectées (stock insuffisant dans les articles)"
-            print(f"   ⚠️ {warning_msg}")
             # Dans ce cas, on ne lève pas d'exception car au moins une partie a été affectée
 
     def peut_vendre(self, quantite_demandee):
@@ -1082,28 +1351,20 @@ class VendorActivity(models.Model):
         # Verrouiller l'instance en base pour éviter les conditions de concurrence
         locked_activity = VendorActivity.objects.select_for_update().get(id=self.id)
         
-        print(f"🔒 Verrouillage activité {locked_activity.id}")
-        print(f"   Quantité demandée: {quantite}")
-        print(f"   Quantité restante actuelle: {locked_activity.quantity_restante}")
-        print(f"   Quantité assignée: {locked_activity.quantity_assignes}")
-        print(f"   Quantité déjà vendue: {locked_activity.quantity_sales}")
         
         # CORRECTION CRITIQUE : Vérification et correction systématique
         quantite_calculee_restante = locked_activity.quantity_assignes - locked_activity.quantity_sales
         
         # Si incohérence détectée, corriger IMMÉDIATEMENT et SAUVEGARDER
         if quantite_calculee_restante != locked_activity.quantity_restante:
-            print(f"⚠️ Incohérence détectée: restante={locked_activity.quantity_restante}, calculée={quantite_calculee_restante}")
             
             # Appliquer la correction
             ancienne_valeur = locked_activity.quantity_restante
             locked_activity.quantity_restante = max(0, quantite_calculee_restante)
             
-            print(f"🔧 Correction appliquée: {ancienne_valeur} → {locked_activity.quantity_restante}")
             
             # CORRECTION : SAUVEGARDER LA CORRECTION avant de continuer
             locked_activity.save(update_fields=['quantity_restante'])
-            print(f"💾 Correction sauvegardée en base")
             
             # Vérification de sécurité après correction
             if locked_activity.quantity_restante < 0:
@@ -1140,12 +1401,6 @@ class VendorActivity(models.Model):
         # CORRECTION: Sauvegarde avec validation complète
         locked_activity.save()
         
-        print(f"✅ Vente effectuée avec succès:")
-        print(f"   Quantité vendue: {quantite}")
-        print(f"   Nouvelles ventes totales: {locked_activity.quantity_sales}")
-        print(f"   Nouvelle quantité restante: {locked_activity.quantity_restante}")
-        print(f"   Vérification: {locked_activity.quantity_sales} + {locked_activity.quantity_restante} = {locked_activity.quantity_assignes}")
-        print(f"🔓 Déverrouillage activité {locked_activity.id}")
         
         # Mettre à jour l'instance actuelle avec les nouvelles valeurs
         self.quantity_sales = locked_activity.quantity_sales
@@ -1158,7 +1413,6 @@ class VendorActivity(models.Model):
         ANCIENNE MÉTHODE - DÉPRÉCIÉE
         Cette méthode n'est plus utilisée car elle ne gère pas les conditions de concurrence
         """
-        print("⚠️ ATTENTION: incrementer_ventes() est déprécié. Utilisez vendre_avec_verrouillage()")
         
         if quantite <= 0:
             return
@@ -1175,7 +1429,6 @@ class VendorActivity(models.Model):
         
         # Sauvegarder avec validation
         self.save(update_fields=['quantity_sales', 'quantity_restante'])
-        print(f"📊 Ventes incrémentées: +{quantite}, Restant: {self.quantity_restante}")
     
     def quantite_restante_calculee(self):
         """Retourne la quantité restante calculée (pour vérification)"""
@@ -1189,9 +1442,6 @@ class VendorActivity(models.Model):
         """Vérifie la cohérence des quantités"""
         calculee = self.quantite_restante_calculee()
         if calculee != self.quantity_restante:
-            print(f"⚠️ Incohérence détectée:")
-            print(f"   Quantité restante stockée: {self.quantity_restante}")
-            print(f"   Quantité restante calculée: {calculee}")
             return False
         return True
     
@@ -1205,14 +1455,12 @@ class VendorActivity(models.Model):
             self.quantity_sales == 0):
             # Cas spécial : initialisation manquée
             self.quantity_restante = self.quantity_assignes
-            print(f"🔧 Initialisation manquée corrigée: 0 → {self.quantity_restante}")
         else:
             # Cas normal : recalcul basé sur les ventes
             self.quantity_restante = self.quantite_restante_calculee()
         
         if ancienne_valeur != self.quantity_restante:
             self.save(update_fields=['quantity_restante'])
-            print(f"🔧 Quantité restante corrigée: {ancienne_valeur} → {self.quantity_restante}")
         
         return self.quantity_restante
 
@@ -1323,6 +1571,11 @@ class Purchase(models.Model):
         related_name='purchases',
         verbose_name="Vendeur ambulant"
     )
+    # Fiche du pushcart dans le Merchant Graph (créée ou retrouvée par téléphone à l'enregistrement)
+    merchant = models.ForeignKey(
+        'PointOfSale', null=True, blank=True, on_delete=models.SET_NULL,
+        related_name='pushcart_purchases', verbose_name="Fiche marchand (pushcart)",
+    )
     first_name = models.CharField(max_length=100, verbose_name="Prénom")
     last_name = models.CharField(max_length=100, verbose_name="Nom")
     zone = models.CharField(max_length=100, verbose_name="Zone de vente")
@@ -1339,6 +1592,13 @@ class Purchase(models.Model):
     longitude = models.FloatField(blank=True, null=True, verbose_name="Longitude")
     phone = models.CharField(max_length=100, blank=True, verbose_name="Type de pushcard",unique=True)
 
+    etat_branding = models.CharField(
+        max_length=10,
+        choices=EtatBranding.choices,
+        default=EtatBranding.MOYEN,
+        verbose_name="Etat du branding",
+        help_text="Evaluation visuelle du branding du pushcard (Bon / Moyen / Mauvais)",
+    )
     class Meta:
         verbose_name = "Achat"
         verbose_name_plural = "Achats"
@@ -1422,19 +1682,15 @@ class Sale(models.Model):
         
         # Si c'est une nouvelle vente
         if self._state.adding:
-            print(f"💰 Création nouvelle vente: {self.quantity} unités")
             
             # Utiliser la méthode atomique pour effectuer la vente
             try:
                 self.vendor_activity.vendre_avec_verrouillage(self.quantity)
-                print(f"✅ Stock mis à jour avec succès")
             except ValidationError as e:
-                print(f"❌ Erreur lors de la vente: {e}")
                 raise e
         
         # Sauvegarder la vente
         super().save(*args, **kwargs)
-        print(f"💾 Vente sauvegardée: ID={self.id}")
     
     def __str__(self):
         return f"Vente {self.quantity} unités - {self.vendor_activity.vendor.full_name}"
@@ -1493,19 +1749,15 @@ class SalePOS(models.Model):
         
         # Si c'est une nouvelle vente
         if self._state.adding:
-            print(f"💰 Création nouvelle vente: {self.quantity} unités")
             
             # Utiliser la méthode atomique pour effectuer la vente
             try:
                 self.vendor_activity.vendre_avec_verrouillage(self.quantity)
-                print(f"✅ Stock mis à jour avec succès")
             except ValidationError as e:
-                print(f"❌ Erreur lors de la vente: {e}")
                 raise e
         
         # Sauvegarder la vente
         super().save(*args, **kwargs)
-        print(f"💾 Vente sauvegardée: ID={self.id}")
     
     def __str__(self):
         return f"Vente {self.quantity} unités - {self.vendor_activity.vendor.full_name}"
@@ -1606,3 +1858,225 @@ class Quartier(models.Model):
     
     def __str__(self):
         return f"{self.nom} - {self.ville.nom}"
+
+
+ 
+ 
+ 
+def haversine_m(lat1, lon1, lat2, lon2):
+    """Distance en mètres entre deux points GPS."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+ 
+ 
+def default_checklist():
+    return [
+        {"id": "branding", "label": "Branding / affiche posé conforme", "required": True},
+        {"id": "produit_visible", "label": "Produit visible et bien placé", "required": True},
+        {"id": "avant_apres", "label": "Photos avant et après réalisées", "required": True},
+        {"id": "accord", "label": "Accord du commerçant obtenu", "required": False},
+    ]
+ 
+ 
+class Campaign(models.Model):
+    STATUS_CHOICES = [
+        ("brouillon", "Brouillon"),
+        ("planifiee", "Planifiée"),
+        ("en_cours", "En cours"),
+        ("terminee", "Terminée"),
+        ("annulee", "Annulée"),
+    ]
+ 
+    client_name = models.CharField(max_length=200)
+    name = models.CharField(max_length=200)
+    objective = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="brouillon")
+    budget = models.DecimalField(max_digits=15, decimal_places=2, default=0)
+    cost_per_mission = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    start_date = models.DateField()
+    end_date = models.DateField()
+    checklist = models.JSONField(default=default_checklist)
+    min_photos = models.PositiveIntegerField(default=2)
+    geofence_meters = models.PositiveIntegerField(default=50)
+    # Photo des critères de ciblage utilisés (explicabilité, doc §9)
+    targeting = models.JSONField(default=dict, blank=True)
+    # Campagne menée par des distributeurs secondaires : chacun a le même objectif sur la période, sur les produits
+    # poussés (tous si aucun) ; la réussite se lit par distributeur, puis par point de vente qu'il sert.
+    GOALS = [("ca", "Ventes aux points de vente (FCFA)"), ("pdv", "Points de vente servis"),
+             ("volume", "Unités vendues"), ("nouveaux_pdv", "Nouveaux points de vente")]
+    distributors = models.ManyToManyField("PointOfSale", blank=True, related_name="distributor_campaigns")
+    products = models.ManyToManyField("Product", blank=True, related_name="campaigns")
+    goal_kind = models.CharField(max_length=15, choices=GOALS, blank=True, default="")
+    goal_value = models.DecimalField(max_digits=15, decimal_places=2, default=0)
+    created_by = models.ForeignKey(User, null=True, on_delete=models.SET_NULL, related_name="campaigns")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+ 
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "Campagne d'activation"
+        verbose_name_plural = "Campagnes d'activation"
+ 
+    def __str__(self):
+        return f"{self.name} — {self.client_name}"
+ 
+ 
+class Mission(models.Model):
+    STATUS_CHOICES = [
+        ("a_faire", "À faire"),
+        ("en_cours", "En cours"),
+        ("soumise", "Soumise"),
+        ("validee", "Validée"),
+        ("rejetee", "Rejetée"),
+    ]
+ 
+    campaign = models.ForeignKey(Campaign, on_delete=models.CASCADE, related_name="missions")
+    point_of_sale = models.ForeignKey("PointOfSale", on_delete=models.CASCADE, related_name="missions")
+    agent = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="activation_missions")
+    # Campagne de distributeurs : le distributeur qui sert ce point de vente
+    distributor = models.ForeignKey("PointOfSale", null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="campaign_missions")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="a_faire")
+    match_score = models.PositiveIntegerField(default=0)
+    scheduled_date = models.DateField(null=True, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="reviewed_missions")
+    checklist_result = models.JSONField(default=dict, blank=True)
+    rejection_reason = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+ 
+    class Meta:
+        unique_together = ["campaign", "point_of_sale"]
+        ordering = ["-match_score", "id"]
+ 
+    def __str__(self):
+        return f"{self.campaign.name} / {self.point_of_sale.name}"
+ 
+ 
+class MissionProof(models.Model):
+    TYPE_CHOICES = [("avant", "Avant"), ("apres", "Après"), ("autre", "Autre")]
+    REVIEW_CHOICES = [("en_attente", "En attente"), ("valide", "Validée"), ("rejete", "Rejetée")]
+ 
+    mission = models.ForeignKey(Mission, on_delete=models.CASCADE, related_name="proofs")
+    image = models.ImageField(upload_to="activation_proofs/")
+    type = models.CharField(max_length=10, choices=TYPE_CHOICES, default="apres")
+    latitude = models.FloatField(null=True, blank=True)
+    longitude = models.FloatField(null=True, blank=True)
+    captured_at = models.DateTimeField(default=timezone.now)
+    distance_m = models.FloatField(null=True, blank=True, editable=False)
+    within_geofence = models.BooleanField(default=False, editable=False)
+    # Réservé au Scout/Trade Agent (vision) — rempli plus tard, jamais décisionnel seul
+    ai_confidence = models.FloatField(null=True, blank=True)
+    review_status = models.CharField(max_length=12, choices=REVIEW_CHOICES, default="en_attente")
+    created_at = models.DateTimeField(auto_now_add=True)
+ 
+    class Meta:
+        ordering = ["captured_at"]
+ 
+    def save(self, *args, **kwargs):
+        pos = self.mission.point_of_sale
+        if None not in (self.latitude, self.longitude, pos.latitude, pos.longitude):
+            self.distance_m = round(haversine_m(self.latitude, self.longitude, pos.latitude, pos.longitude), 1)
+            self.within_geofence = self.distance_m <= self.mission.campaign.geofence_meters
+        else:
+            self.distance_m, self.within_geofence = None, False
+        super().save(*args, **kwargs)
+ 
+ 
+class MissionEvent(models.Model):
+    """
+    Journal d'événements append-only chaîné par hash (« Proof-of-Execution Ledger »,
+    doc §14 — sans blockchain). Ne jamais modifier ni supprimer une ligne.
+    """
+    mission = models.ForeignKey(Mission, on_delete=models.CASCADE, related_name="events")
+    type = models.CharField(max_length=40)
+    actor = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
+    payload = models.JSONField(default=dict)
+    prev_hash = models.CharField(max_length=64, blank=True, default="")
+    hash = models.CharField(max_length=64, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+ 
+    class Meta:
+        ordering = ["id"]
+ 
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise RuntimeError("MissionEvent est immuable.")
+        last = MissionEvent.objects.filter(mission=self.mission).order_by("-id").first()
+        self.prev_hash = last.hash if last else ""
+        body = json.dumps(
+            {"m": self.mission_id, "t": self.type, "a": self.actor_id, "p": self.payload, "h": self.prev_hash},
+            sort_keys=True, default=str,
+        )
+        self.hash = hashlib.sha256(body.encode()).hexdigest()
+        super().save(*args, **kwargs)
+ 
+ 
+def log_event(mission, type_, actor=None, **payload):
+    return MissionEvent.objects.create(mission=mission, type=type_, actor=actor, payload=payload)
+
+
+class StockTransfer(models.Model):
+    """
+    Transfert de stock d'un distributeur principal vers un de ses secondaires.
+    Envoi : le stock du principal baisse. Réception : le secondaire confirme les quantités reçues,
+    son stock monte d'autant ; un écart éventuel reste tracé.
+    """
+    STATUSES = [('propose', 'Proposé (à confirmer)'), ('envoye', 'Envoyé'), ('recu', 'Reçu'), ('recu_ecart', 'Reçu avec écart'),
+                ('annule', 'Annulé')]
+    ORIGINS = [('manuel', 'Envoi du principal'), ('commande', 'Commande du secondaire'),
+               ('stock_faible', 'Stock faible détecté')]
+
+    source = models.ForeignKey(PointOfSale, on_delete=models.PROTECT, related_name='transfers_out')
+    origin = models.CharField(max_length=15, choices=ORIGINS, default='manuel')
+    # Commande du secondaire à son principal : le transfert est sa livraison (mêmes mouvements de stock)
+    order = models.OneToOneField('Order', null=True, blank=True, on_delete=models.SET_NULL, related_name='transfer')
+    destination = models.ForeignKey(PointOfSale, on_delete=models.PROTECT, related_name='transfers_in')
+    status = models.CharField(max_length=12, choices=STATUSES, default='envoye')
+    note = models.CharField(max_length=255, blank=True, default='')
+    sent_by = models.ForeignKey(User, null=True, on_delete=models.SET_NULL, related_name='+')
+    sent_at = models.DateTimeField(default=timezone.now)
+    received_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+    received_at = models.DateTimeField(null=True, blank=True)
+    reception_note = models.CharField(max_length=255, blank=True, default='')
+
+    class Meta:
+        ordering = ['-sent_at']
+        verbose_name = "Transfert de stock"
+
+    def __str__(self):
+        return f"Transfert #{self.pk} {self.source} → {self.destination}"
+
+
+class StockTransferItem(models.Model):
+    transfer = models.ForeignKey(StockTransfer, on_delete=models.CASCADE, related_name='items')
+    variant = models.ForeignKey(ProductVariant, on_delete=models.PROTECT, related_name='transfer_items')
+    quantity_sent = models.PositiveIntegerField()
+    quantity_received = models.PositiveIntegerField(null=True, blank=True)
+    received_variant = models.ForeignKey(ProductVariant, null=True, blank=True, on_delete=models.SET_NULL,
+                                         related_name='+')
+    order_item = models.ForeignKey('OrderItem', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
+
+
+class AccessEvent(models.Model):
+    """Journal des connexions et déconnexions (dashboard, app Terrain, app Commerce)."""
+    APPS = [('dashboard', 'Dashboard'), ('terrain', 'App Terrain'), ('commerce', 'App Commerce'), ('autre', 'Autre')]
+    EVENTS = [('connexion', 'Connexion'), ('deconnexion', 'Déconnexion'), ('echec', 'Échec de connexion'),
+              ('refus', 'Accès refusé à l\'application')]
+
+    user = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name='access_events')
+    username = models.CharField(max_length=150)
+    app = models.CharField(max_length=12, choices=APPS, default='autre')
+    event = models.CharField(max_length=12, choices=EVENTS)
+    ip = models.GenericIPAddressField(null=True, blank=True)
+    user_agent = models.CharField(max_length=255, blank=True, default='')
+    at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        ordering = ['-at']
+        verbose_name = "Événement de connexion"

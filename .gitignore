@@ -1,0 +1,11 @@
+.env
+.env.ancien-notes
+.venv/
+__pycache__/
+*.pyc
+*.sqlite3
+media/
+staticfiles/
+.DS_Store
+.local-credentials.txt
+.biblos_demo_acces.local
